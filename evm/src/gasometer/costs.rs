@@ -232,33 +232,29 @@ pub fn sstore_cost(
     is_cold: bool,
     config: &Config,
 ) -> Result<u64, ExitError> {
-    let gas_cost = if config.estimate {
-        config.gas_sstore_set
-    } else {
-        if config.sstore_gas_metering {
-            if config.sstore_revert_under_stipend && gas <= config.call_stipend {
-                return Err(ExitError::OutOfGas);
-            }
+    let gas_cost = if config.sstore_gas_metering {
+        if config.sstore_revert_under_stipend && gas <= config.call_stipend {
+            return Err(ExitError::OutOfGas);
+        }
 
-            if new == current {
-                config.gas_sload
-            } else {
-                if original == current {
-                    if original.is_zero() {
-                        config.gas_sstore_set
-                    } else {
-                        config.gas_sstore_reset
-                    }
-                } else {
-                    config.gas_sload
-                }
-            }
+        if new == current {
+            config.gas_sload
         } else {
-            if current.is_zero() && !new.is_zero() {
-                config.gas_sstore_set
+            if original == current {
+                if original.is_zero() {
+                    config.gas_sstore_set
+                } else {
+                    config.gas_sstore_reset
+                }
             } else {
-                config.gas_sstore_reset
+                config.gas_sload
             }
+        }
+    } else {
+        if current.is_zero() && !new.is_zero() {
+            config.gas_sstore_set
+        } else {
+            config.gas_sstore_reset
         }
     };
     Ok(
@@ -301,15 +297,23 @@ pub fn call_cost(
     is_call: bool,
     new_account: bool,
     config: &Config,
-) -> u64 {
+) -> Result<u64, ExitError> {
     let transfers_value = value != U256::default();
-    address_access_cost(
+    let transfer_cost = xfer_cost(is_call_or_callcode, transfers_value);
+    let cost = address_access_cost(
         is_cold,
         delegated_designator_is_cold,
         config.gas_call,
         config,
-    ) + xfer_cost(is_call_or_callcode, transfers_value)
-        + new_cost(is_call, new_account, transfers_value, config)
+    ) + transfer_cost
+        + new_cost(is_call, new_account, transfers_value, config);
+
+    // Unused stipend returns to the caller; a value call must fund it from its own charge.
+    if transfer_cost != 0 && config.call_stipend > cost {
+        return Err(ExitError::OutOfGas);
+    }
+
+    Ok(cost)
 }
 
 pub const fn non_delegated_access_cost(is_cold: bool, regular_value: u64, config: &Config) -> u64 {

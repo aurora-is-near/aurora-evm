@@ -453,12 +453,19 @@ fn sstore_reads_the_original_only_for_net_metering() {
             let outcome = run(&case, 50_000);
 
             assert!(outcome.reason.is_succeed(), "{:?}", outcome.reason);
-            assert_eq!(
-                outcome.original_reads,
-                usize::from(net_metering && !estimate)
-            );
+            assert_eq!(outcome.original_reads, usize::from(net_metering));
         }
     }
+}
+
+#[test]
+fn estimate_rejects_sstore_at_the_stipend_before_reading_storage() {
+    let mut case = Case::new("estimate SSTORE into a cold slot", sstore(), 2301);
+    case.config.estimate = true;
+    let outcome = run(&case, case.config.call_stipend);
+
+    assert_eq!(outcome.reason, ExitReason::Error(ExitError::OutOfGas));
+    assert_eq!(outcome.reads, 0);
 }
 
 #[test]
