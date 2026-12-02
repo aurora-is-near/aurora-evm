@@ -1,5 +1,5 @@
 use crate::types::Spec;
-use aurora_evm::backend::{Apply, Basic, MemoryAccount};
+use aurora_evm::backend::{Apply, ApplyCode, Basic, MemoryAccount};
 use aurora_evm::executor::stack::Authorization;
 use primitive_types::{H160, H256, U256};
 use serde::{Deserialize, Serialize};
@@ -69,7 +69,7 @@ where
             } => Self::Modify {
                 address,
                 basic,
-                code,
+                code: code.map(ApplyCode::into_bytes),
                 storage: storage.into_iter().collect(),
                 reset_storage,
             },

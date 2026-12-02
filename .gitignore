@@ -10,4 +10,5 @@ target
 **/result
 tests.bin
 Cargo.lock
+!docs/benchmarks/rv32/Cargo.lock
 ethtests/
