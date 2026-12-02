@@ -300,6 +300,8 @@ fn eval_table<H: InterpreterHandler>(
         match handler.before_bytecode(op, pc, state, address) {
             Ok(()) => (),
             Err(e) => {
+                #[cfg(feature = "tracing")]
+                handler.after_bytecode(&Err(crate::Capture::Exit(e.clone().into())), state);
                 state.exit(e.clone().into());
                 return Control::Exit(ExitReason::Error(e));
             }
