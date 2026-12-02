@@ -64,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restore `with-codec` builds: SCALE index 15 remains `InvalidCode`, 16 remains
+  `CreateContractStartingWithEF`, and `UsizeOverflow` uses the distinct index 17.
 - With a finite `Config::memory_limit`, `Memory::resize_offset` and `Memory::resize_end`
   now return `OutOfGas` if the word-rounded end exceeds the cap. An opcode exceeding
   the cap on a read or write halts its frame with `OutOfGas` instead

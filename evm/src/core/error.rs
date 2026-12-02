@@ -132,10 +132,6 @@ pub enum ExitError {
     #[cfg_attr(feature = "with-codec", codec(index = 7))]
     CreateContractLimit,
 
-    /// Invalid opcode during execution or starting byte is 0xef. See [EIP-3541](https://github.com/ethereum/EIPs/blob/master/EIPS/eip-3541.md).
-    #[cfg_attr(feature = "with-codec", codec(index = 15))]
-    InvalidCode(Opcode),
-
     /// An opcode accesses external information, but the request is off offset
     /// limit (runtime).
     #[cfg_attr(feature = "with-codec", codec(index = 8))]
@@ -165,11 +161,16 @@ pub enum ExitError {
     #[cfg_attr(feature = "with-codec", codec(index = 14))]
     MaxNonce,
 
-    /// `usize` casting overflow
+    /// Invalid opcode during execution or starting byte is 0xef. See [EIP-3541](https://github.com/ethereum/EIPs/blob/master/EIPS/eip-3541.md).
     #[cfg_attr(feature = "with-codec", codec(index = 15))]
-    UsizeOverflow,
+    InvalidCode(Opcode),
+
     #[cfg_attr(feature = "with-codec", codec(index = 16))]
     CreateContractStartingWithEF,
+
+    /// `usize` casting overflow
+    #[cfg_attr(feature = "with-codec", codec(index = 17))]
+    UsizeOverflow,
 }
 
 impl From<ExitError> for ExitReason {
