@@ -146,7 +146,7 @@ impl JournalCode {
         match self {
             Self::NotSet => None,
             Self::Empty => Some(Vec::new().into()),
-            Self::Bytecode(code ) => {
+            Self::Bytecode(code) => {
                 let cached_hash = code.hash.get().copied();
                 let bytes = Rc::try_unwrap(code)
                     .map_or_else(|shared| shared.code.clone(), |owned| owned.code);
