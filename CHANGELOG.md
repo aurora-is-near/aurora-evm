@@ -14,9 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `Apply::Modify::code` is now `Option<ApplyCode>`. Producers use
+  `Some(bytes.into())` to replace code, including clearing it, or `None` to preserve it.
+  Producers holding a `JournalCode` use `into_apply_code()` to preserve its cached hash.
+  Consumers storing a code hash should use `into_parts()` to take both bytes and hash,
+  reusing any journal hash instead of computing it again. Byte-only consumers use
+  `as_bytes()` or `into_bytes()` without forcing a hash. External producers cannot
+  supply an unchecked hash.
 - **Breaking:** `MemoryStackAccount::code` is now `JournalCode`, the journal's code override.
   `JournalCode::default()` keeps the backend code; `bytes.into()` installs the bytes, and
-  empty bytes clear the code. `Apply::Modify::code` remains `Option<Vec<u8>>`.
+  empty bytes clear the code.
   `MemoryStackAccount`, `MemoryStackSubstate`, and `MemoryStackState` no longer implement
   `Send` or `Sync`.
 - Memory stack frames share the immutable bytes and lazy hash of each installed code version.
