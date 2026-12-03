@@ -64,6 +64,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- If resuming a parent after CALL or CREATE fails, the executor now closes that frame
+  through the normal exit path instead of returning with frames still open. Fatal subcalls
+  discard all affected frames; a precompile cannot turn them into success, revert, or
+  a normal CALL failure.
 - With a finite `Config::memory_limit`, `Memory::resize_offset` and `Memory::resize_end`
   now return `OutOfGas` if the word-rounded end exceeds the cap. An opcode exceeding
   the cap on a read or write halts its frame with `OutOfGas` instead

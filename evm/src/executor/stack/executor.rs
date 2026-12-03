@@ -566,9 +566,10 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
                     inner_runtime.finish_call(reason, return_data)
                 }
             };
-            // Early exit if passing on the result caused an error
+            // A failed continuation halts the parent, not the executor. The next iteration
+            // closes that frame through the same cleanup and tracing path as any other exit.
             if let Err(e) = maybe_error {
-                return (e, None, Vec::new());
+                inner_runtime.exit(e);
             }
         }
     }
@@ -1281,14 +1282,22 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             }
         }
 
-        if let Some(result) = self.precompile_set.execute(&mut StackExecutorHandle {
+        let precompiles = self.precompile_set;
+        let mut handle = StackExecutorHandle {
             executor: self,
             code_address,
             input: &input,
             gas_limit: Some(gas_limit),
             context: &context,
             is_static: frame_is_static,
-        }) {
+            subcall_fatal: None,
+        };
+        let result = precompiles.execute(&mut handle);
+        // Even a precompile that ignores its subcall's result cannot mask a fatal exit.
+        let result = handle.subcall_fatal.map_or(result, |exit_status| {
+            Some(Err(PrecompileFailure::Fatal { exit_status }))
+        });
+        if let Some(result) = result {
             // A precompile cannot turn a failed gas charge into success or a revert.
             let result = match (result, self.state.metadata().gasometer.check()) {
                 (Ok(_) | Err(PrecompileFailure::Revert { .. }), Err(exit_status)) => {
@@ -1870,6 +1879,7 @@ struct StackExecutorHandle<'inner, 'config, 'precompiles, S, P> {
     gas_limit: Option<u64>,
     context: &'inner Context,
     is_static: bool,
+    subcall_fatal: Option<ExitFatal>,
 }
 
 impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
@@ -1892,6 +1902,9 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
         is_static: bool,
         context: &Context,
     ) -> (ExitReason, Vec<u8>) {
+        if let Some(fatal) = &self.subcall_fatal {
+            return (ExitReason::Fatal(fatal.clone()), Vec::new());
+        }
         let value = transfer
             .as_ref()
             .map_or(U256_ZERO, |transfer| transfer.value);
@@ -1948,7 +1961,7 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
         });
 
         // Perform the subcall
-        match Handler::call(
+        let result = match Handler::call(
             self.executor,
             code_address,
             transfer,
@@ -1970,7 +1983,12 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
                     self.executor.execute_with_call_stack(&mut call_stack);
                 emit_exit!(reason, return_data)
             }
+        };
+        if let ExitReason::Fatal(fatal) = &result.0 {
+            self.executor.state.metadata_mut().gasometer.fail();
+            self.subcall_fatal = Some(fatal.clone());
         }
+        result
     }
 
     /// Record cost to the Runtime gasometer.
@@ -1989,6 +2007,10 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
         proof_size: Option<u64>,
         storage_growth: Option<u64>,
     ) -> Result<(), ExitError> {
+        // The same stop signal as in `log`; the fatal reason replaces it.
+        if self.subcall_fatal.is_some() {
+            return Err(ExitError::OutOfGas);
+        }
         self.executor
             .state
             .record_external_cost(ref_time, proof_size, storage_growth)
@@ -1996,6 +2018,9 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
 
     /// Refund Substrate specific cost.
     fn refund_external_cost(&mut self, ref_time: Option<u64>, proof_size: Option<u64>) {
+        if self.subcall_fatal.is_some() {
+            return;
+        }
         self.executor
             .state
             .refund_external_cost(ref_time, proof_size);
@@ -2008,6 +2033,12 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
 
     /// Record a log.
     fn log(&mut self, address: H160, topics: Vec<H256>, data: Vec<u8>) -> Result<(), ExitError> {
+        // After a fatal subcall this error only tells the precompile to stop: the executor
+        // replaces whatever it returns with the fatal reason. `ExitError` has no fatal
+        // variant, so this matches what the failed gasometer returns from `record_cost`.
+        if self.subcall_fatal.is_some() {
+            return Err(ExitError::OutOfGas);
+        }
         Handler::log(self.executor, address, topics, data)
     }
 

@@ -16,6 +16,9 @@ use primitive_types::{H160, H256, U256};
 
 type PrecompileResult = Result<PrecompileOutput, PrecompileFailure>;
 
+#[path = "precompile_subcall/fatal.rs"]
+mod fatal;
+
 const CALLER: H160 = H160([0xca; 20]);
 /// The precompile making the subcall.
 const SUBCALLER: H160 = H160([
@@ -430,14 +433,8 @@ fn execute(case: &Case, to: H160, prober_code: Vec<u8>, frame_gas: u64) -> Outco
     )
 }
 
-fn execute_with_precompiles(
-    case: &Case,
-    to: H160,
-    prober_code: Vec<u8>,
-    frame_gas: u64,
-    precompiles: &Subcaller,
-) -> Outcome {
-    let vicinity = MemoryVicinity {
+fn vicinity() -> MemoryVicinity {
+    MemoryVicinity {
         gas_price: U256::one(),
         effective_gas_price: U256::one(),
         origin: CALLER,
@@ -452,7 +449,17 @@ fn execute_with_precompiles(
         block_base_fee_per_gas: U256::zero(),
         blob_gas_price: None,
         blob_hashes: Vec::new(),
-    };
+    }
+}
+
+fn execute_with_precompiles(
+    case: &Case,
+    to: H160,
+    prober_code: Vec<u8>,
+    frame_gas: u64,
+    precompiles: &Subcaller,
+) -> Outcome {
+    let vicinity = vicinity();
     let account = |balance: u64, code: Vec<u8>| MemoryAccount {
         nonce: U256::one(),
         balance: U256::from(balance),
