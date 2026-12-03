@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Committing nested memory frames merges storage and access lists without rebuilding a
+  large parent for each small child. Exporting the journal walks accounts and slots in order.
 - **Breaking:** `MemoryStackAccount::code` is now `JournalCode`, the journal's code override.
   `JournalCode::default()` keeps the backend code; `bytes.into()` installs the bytes, and
   empty bytes clear the code. `Apply::Modify::code` remains `Option<Vec<u8>>`.

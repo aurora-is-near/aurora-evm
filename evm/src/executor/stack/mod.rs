@@ -4,6 +4,7 @@
 
 mod executor;
 mod memory;
+mod merge;
 mod precompile;
 mod tagged_runtime;
 

@@ -212,7 +212,7 @@ impl<'config> MemoryStackSubstate<'config> {
     /// It panics if parent presents
     #[must_use]
     pub fn deconstruct<B: Backend>(
-        mut self,
+        self,
         backend: &B,
     ) -> (
         impl IntoIterator<Item = Apply<impl IntoIterator<Item = (H256, H256)>>>,
@@ -220,54 +220,39 @@ impl<'config> MemoryStackSubstate<'config> {
     ) {
         assert!(self.parent.is_none());
 
-        let mut applies = Vec::<Apply<BTreeMap<H256, H256>>>::new();
+        let mut applies = Vec::new();
+        let mut accounts = self.accounts.into_iter().peekable();
+        let mut slots = self.storages.into_iter().peekable();
 
-        let mut addresses = BTreeSet::new();
-
-        for address in self.accounts.keys() {
-            addresses.insert(*address);
-        }
-
-        for (address, _) in self.storages.keys() {
-            addresses.insert(*address);
-        }
-
-        for address in addresses {
+        // Both maps are ordered by address. Consume each account and slot exactly once,
+        // including storage-only addresses which have no account entry in the journal.
+        while let Some(address) = accounts
+            .peek()
+            .map(|(a, _)| *a)
+            .into_iter()
+            .chain(slots.peek().map(|((a, _), _)| *a))
+            .min()
+        {
+            let account = accounts.next_if(|(a, _)| *a == address);
+            let storage = core::iter::from_fn(|| slots.next_if(|((a, _), _)| *a == address))
+                .map(|((_, key), value)| (key, value));
             if self.deletes.contains(&address) {
+                storage.for_each(drop);
                 continue;
             }
 
-            let mut storage = BTreeMap::new();
-            for ((oa, ok), ov) in &self.storages {
-                if *oa == address {
-                    storage.insert(*ok, *ov);
-                }
-            }
-
-            let apply = {
-                let account = if self.is_created(address) {
-                    let account = self
-                        .accounts
-                        .get_mut(&address)
-                        .expect("New account was just inserted");
-                    // Reset storage for CREATE call as initially it's always should be empty.
-                    // NOTE: related to `ethereum-tests`: `stSStoreTest/InitCollisionParis.json`
-                    account.reset = true;
-                    account
-                } else {
-                    self.account_mut(address, backend)
-                };
-
-                Apply::Modify {
-                    address,
-                    basic: account.basic,
-                    code: mem::take(&mut account.code).into_bytes(),
-                    storage,
-                    reset_storage: account.reset,
-                }
-            };
-
-            applies.push(apply);
+            let account = account.map_or_else(
+                || Self::load_account_for_frame(None, address, backend),
+                |(_, account)| account,
+            );
+            applies.push(Apply::Modify {
+                address,
+                basic: account.basic,
+                code: account.code.into_bytes(),
+                storage: storage.collect::<Vec<_>>(),
+                // CREATE starts with empty storage (InitCollisionParis).
+                reset_storage: account.reset || self.creates.contains(&address),
+            });
         }
 
         for address in self.deletes {
@@ -308,10 +293,10 @@ impl<'config> MemoryStackSubstate<'config> {
         self.logs.append(&mut exited.logs);
 
         self.commit_accounts(exited.accounts);
-        self.storages.append(&mut exited.storages);
-        self.tstorages.append(&mut exited.tstorages);
-        self.deletes.append(&mut exited.deletes);
-        self.creates.append(&mut exited.creates);
+        super::merge::overlay(&mut self.storages, exited.storages);
+        super::merge::overlay(&mut self.tstorages, exited.tstorages);
+        super::merge::union(&mut self.deletes, exited.deletes);
+        super::merge::union(&mut self.creates, exited.creates);
         Ok(())
     }
 
@@ -321,16 +306,11 @@ impl<'config> MemoryStackSubstate<'config> {
     /// the child's account data replaces the parent's but preserves any earlier reset.
     /// The caller merges the child's slot writes afterwards, so writes after a reset survive.
     fn commit_accounts(&mut self, child_accounts: BTreeMap<H160, MemoryStackAccount>) {
-        // Collect child resets before merging flags: a parent reset must not clear slots twice.
-        let resets: BTreeSet<_> = child_accounts
-            .iter()
-            .filter_map(|(address, account)| account.reset.then_some(*address))
-            .collect();
-
-        // Only parent writes are in this map; exit_commit appends the child's writes afterwards.
-        if !resets.is_empty() {
-            self.storages
-                .retain(|(address, _), _| !resets.contains(address));
+        // Clear only the accounts reset by the child, before merging its new slot writes.
+        for (address, child) in &child_accounts {
+            if child.reset {
+                self.remove_account_slots(*address);
+            }
         }
 
         // With no parent account entries to reconcile, move the whole child map.
@@ -520,18 +500,13 @@ impl<'config> MemoryStackSubstate<'config> {
     }
 
     pub fn reset_storage<B: Backend>(&mut self, address: H160, backend: &B) {
-        let mut removing = Vec::new();
-
-        for (oa, ok) in self.storages.keys() {
-            if *oa == address {
-                removing.push(*ok);
-            }
-        }
-
-        for ok in removing {
-            self.storages.remove(&(address, ok));
-        }
+        self.remove_account_slots(address);
         self.account_mut(address, backend).reset = true;
+    }
+
+    fn remove_account_slots(&mut self, address: H160) {
+        let range = (address, H256::zero())..=(address, H256::repeat_byte(0xff));
+        self.storages.extract_if(range, |_, _| true).for_each(drop);
     }
 
     pub fn log(&mut self, address: H160, topics: Vec<H256>, data: Vec<u8>) {
@@ -943,9 +918,9 @@ impl<'backend, 'config, B: Backend> MemoryStackState<'backend, 'config, B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CodeWithLazyHash, JournalCode, MemoryStackState};
+    use super::{CodeWithLazyHash, JournalCode, MemoryStackState, MemoryStackSubstate};
     use crate::backend::{
-        code_hash_of, Backend, MemoryAccount, MemoryBackend, MemoryVicinity, KECCAK_EMPTY,
+        code_hash_of, Apply, Backend, MemoryAccount, MemoryBackend, MemoryVicinity, KECCAK_EMPTY,
     };
     use crate::executor::stack::executor::StackSubstateMetadata;
     use crate::executor::stack::StackState;
@@ -982,6 +957,159 @@ mod tests {
             chain_id: U256::from(1),
             blob_hashes: vec![],
         }
+    }
+
+    #[test]
+    fn export_groups_storage_only_accounts_and_skips_deleted_slots() {
+        let config = Config::prague();
+        let vicinity = memory_vicinity();
+        let [first, deleted, created, last] = [1, 2, 3, 4].map(H160::repeat_byte);
+        let account = MemoryAccount {
+            balance: 42.into(),
+            ..MemoryAccount::default()
+        };
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::from([(first, account)]));
+        let mut frame = MemoryStackSubstate::new(StackSubstateMetadata::new(0, &config));
+        let lo = H256::zero();
+        let hi = H256::repeat_byte(0xff);
+        frame.set_storage(first, hi, lo);
+        frame.set_storage(first, lo, hi);
+        frame.set_storage(deleted, hi, hi);
+        frame.set_deleted(deleted);
+        frame.set_code(created, vec![1], &backend);
+        frame.set_created(created);
+        frame.set_storage(last, lo, hi);
+        let (applies, _) = frame.deconstruct(&backend);
+        let mut changes = Vec::new();
+        let mut removals = Vec::new();
+
+        for apply in applies {
+            match apply {
+                Apply::Modify {
+                    address,
+                    basic,
+                    storage,
+                    reset_storage,
+                    ..
+                } => {
+                    changes.push((
+                        address,
+                        basic.balance,
+                        storage.into_iter().collect::<Vec<_>>(),
+                        reset_storage,
+                    ));
+                }
+                Apply::Delete { address } => removals.push(address),
+            }
+        }
+
+        assert_eq!(removals, [deleted]);
+        assert_eq!(
+            changes,
+            [
+                (first, 42.into(), vec![(lo, hi), (hi, lo)], false),
+                (created, 0.into(), vec![], true),
+                (last, 0.into(), vec![(lo, hi)], false),
+            ]
+        );
+    }
+
+    #[test]
+    fn child_wins_on_commit_but_a_later_ancestor_rollback_discards_the_merge() {
+        let config = Config::prague();
+        let addr = H160::repeat_byte(0xaa);
+        let key = H256::zero();
+
+        for (parent_size, child_size) in [(1, 12), (12, 1), (6, 12), (12, 12)] {
+            let mut frame = MemoryStackSubstate::new(StackSubstateMetadata::new(0, &config));
+            frame.enter(0, false);
+
+            for i in 0..parent_size {
+                let slot = H256::repeat_byte(i);
+                frame.set_storage(addr, slot, H256::repeat_byte(1));
+                frame.set_tstorage(addr, slot, 1.into());
+                frame.metadata.add_authority(H160::repeat_byte(i), addr);
+            }
+
+            frame.enter(0, false);
+
+            for i in 0..child_size {
+                let slot = H256::repeat_byte(i);
+                frame.set_storage(addr, slot, H256::repeat_byte(2));
+                frame.set_tstorage(addr, slot, 2.into());
+                frame
+                    .metadata
+                    .add_authority(H160::repeat_byte(i), H160::zero());
+            }
+
+            frame.metadata.access_address(addr);
+            frame.metadata.access_storage(addr, key);
+            frame.set_created(addr);
+            frame.set_deleted(addr);
+            frame.log(addr, vec![], vec![1]);
+            frame.exit_commit().unwrap();
+
+            for i in 0..parent_size.max(child_size) {
+                let slot = H256::repeat_byte(i);
+                let value = if i < child_size { 2 } else { 1 };
+                let target = if i < child_size { H160::zero() } else { addr };
+
+                assert_eq!(
+                    frame.known_storage(addr, slot),
+                    Some(H256::repeat_byte(value))
+                );
+                assert_eq!(frame.get_tstorage(addr, slot), value.into());
+                assert_eq!(
+                    frame.get_authority_target_recursive(H160::repeat_byte(i)),
+                    Some(target)
+                );
+            }
+
+            assert!(!frame.is_cold(addr));
+            assert!(!frame.is_storage_cold(addr, key));
+            assert!(frame.is_created(addr));
+            assert!(frame.deleted(addr));
+            assert_eq!(frame.logs().len(), 1);
+
+            frame.exit_revert().unwrap();
+
+            assert_eq!(frame.known_storage(addr, key), None);
+            assert_eq!(frame.get_tstorage(addr, key), U256::zero());
+            assert_eq!(frame.get_authority_target_recursive(H160::zero()), None);
+            assert!(frame.is_cold(addr));
+            assert!(frame.is_storage_cold(addr, key));
+            assert!(!frame.is_created(addr));
+            assert!(!frame.deleted(addr));
+            assert_eq!(frame.logs(), []);
+        }
+    }
+
+    #[test]
+    fn a_committed_reset_removes_both_endpoint_slots_only_for_its_address() {
+        let config = Config::prague();
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+        let mut frame = MemoryStackSubstate::new(StackSubstateMetadata::new(0, &config));
+        let [before, reset, after] = [1, 2, 3].map(H160::repeat_byte);
+        let lo = H256::zero();
+        let hi = H256::repeat_byte(0xff);
+        let old = H256::repeat_byte(1);
+        let new = H256::repeat_byte(2);
+
+        for address in [before, reset, after] {
+            frame.set_storage(address, lo, old);
+            frame.set_storage(address, hi, old);
+        }
+
+        frame.enter(0, false);
+        frame.reset_storage(reset, &backend);
+        frame.set_storage(reset, hi, new);
+        frame.exit_commit().unwrap();
+
+        assert_eq!(frame.known_storage(before, hi), Some(old));
+        assert_eq!(frame.known_storage(reset, lo), Some(H256::zero()));
+        assert_eq!(frame.known_storage(reset, hi), Some(new));
+        assert_eq!(frame.known_storage(after, lo), Some(old));
     }
 
     #[test]
