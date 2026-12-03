@@ -88,10 +88,8 @@ pub fn finish_create(
             runtime.machine.stack_mut().push(U256_ZERO)?;
             Ok(())
         }
-        ExitReason::Fatal(e) => {
-            runtime.machine.stack_mut().push(U256_ZERO)?;
-            Err(e.into())
-        }
+        // Nothing is pushed: a fatal exit halts this frame, so no opcode reads the result.
+        ExitReason::Fatal(e) => Err(e.into()),
     }
 }
 
@@ -132,11 +130,8 @@ pub fn finish_call(
 
             Ok(())
         }
-        ExitReason::Fatal(e) => {
-            runtime.machine.stack_mut().push(U256_ZERO)?;
-
-            Err(e.into())
-        }
+        // Nothing is pushed: a fatal exit halts this frame, so no opcode reads the result.
+        ExitReason::Fatal(e) => Err(e.into()),
     }
 }
 

@@ -75,6 +75,11 @@ impl Runtime {
         &self.machine
     }
 
+    /// Halt a suspended runtime without executing its next opcode.
+    pub(crate) fn exit(&mut self, reason: ExitReason) {
+        self.machine.exit(reason);
+    }
+
     /// Get a reference to the execution context.
     #[must_use]
     pub const fn context(&self) -> &Context {
