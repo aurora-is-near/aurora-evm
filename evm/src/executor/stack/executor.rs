@@ -568,6 +568,10 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             };
             // Early exit if passing on the result caused an error
             if let Err(e) = maybe_error {
+                #[cfg(feature = "tracing")]
+                for ancestor in call_stack.iter_mut().rev() {
+                    ancestor.inner.trace_step_result(Err(&e));
+                }
                 return (e, None, Vec::new());
             }
         }
