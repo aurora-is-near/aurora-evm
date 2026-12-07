@@ -74,6 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restore `with-codec` builds: SCALE index 15 remains `InvalidCode`, 16 remains
+  `CreateContractStartingWithEF`, and `UsizeOverflow` uses the distinct index 17.
 - Direct `Gasometer::record_stipend` calls cannot return more gas than was charged: the excess
   fails the gasometer with `OutOfGas` instead of underflowing the gas used.
 - With a finite `Config::memory_limit`, `Memory::resize_offset` and `Memory::resize_end`
