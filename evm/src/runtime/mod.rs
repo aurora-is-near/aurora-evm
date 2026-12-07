@@ -60,8 +60,12 @@ impl Runtime {
         stack_limit: usize,
         memory_limit: usize,
     ) -> Self {
+        Self::with_machine(Machine::new(code, data, stack_limit, memory_limit), context)
+    }
+
+    pub(crate) const fn with_machine(machine: Machine, context: Context) -> Self {
         Self {
-            machine: Machine::new(code, data, stack_limit, memory_limit),
+            machine,
             return_data_buffer: Vec::new(),
             return_data_len: 0,
             return_data_offset: 0,

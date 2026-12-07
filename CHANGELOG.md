@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Memory::effective_data()` returns an MSIZE-sized snapshot, borrowing materialized
   bytes when possible and padding unwritten bytes with zeroes when needed.
+- `Backend::code_rc` defaults to wrapping the result of `code`. Backends can override it
+  to share existing code without copying its bytes.
 
 ### Changed
 
@@ -55,9 +57,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   either way.
 - The `std` feature no longer enables the optional tracing, SCALE, or Serde dependencies
   on its own; it still forwards their `std` features when they are enabled.
+- `StackExecutor` uses shared code for calls, EIP-7702 designation checks, and
+  `EXTCODESIZE`. Within one top-level execution, call frames reuse jump destination
+  maps, keyed by shared code allocation rather than account address.
+- **Breaking:** `StackExecutor` holds single-threaded `Rc` handles and no longer
+  implements `Send` or `Sync`, even when its state and precompiles do.
 
 ### Removed
 
+- **Breaking:** Removed `Handler::authority_code`. Custom handlers should remove this
+  method from their trait implementation; `get_authority_target` is unchanged.
 - The public `gasometer::dynamic_opcode_cost`. Pricing a dynamic opcode now includes the
   check before its state access, which needs the executor's gasometer, so the function is
   crate-private and called from `StackExecutor::before_bytecode`.

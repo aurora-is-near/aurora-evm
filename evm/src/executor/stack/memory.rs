@@ -729,6 +729,14 @@ impl<B: Backend> Backend for MemoryStackState<'_, '_, B> {
             .unwrap_or_else(|| self.backend.code(address))
     }
 
+    /// Code set in this transaction is copied out of the journal; any other code is the
+    /// backend's shared pointer.
+    fn code_rc(&self, address: H160) -> Rc<Vec<u8>> {
+        self.substate
+            .known_code(address)
+            .map_or_else(|| self.backend.code_rc(address), Rc::new)
+    }
+
     fn code_hash(&self, address: H160) -> H256 {
         self.substate
             .journaled_code(address)
@@ -895,7 +903,7 @@ impl<'config, B: Backend> StackState<'config> for MemoryStackState<'_, 'config, 
         } else {
             // If not found in the cache
             // Get code for delegated address
-            let authority_code = self.code(authority);
+            let authority_code = self.code_rc(authority);
             if let Some(target) = Authorization::get_delegated_address(&authority_code) {
                 // Add to cache
                 self.metadata_mut().add_authority(authority, target);
@@ -1528,7 +1536,8 @@ mod tests {
         }
     }
 
-    /// `has_code` is `code_hash != KECCAK_EMPTY`, and `code_hash` is the hash of `code`.
+    /// `has_code` is `code_hash != KECCAK_EMPTY`, `code_hash` is the hash of `code`, and
+    /// `code_rc` holds the bytes of `code`.
     fn assert_code_invariants<B: Backend>(
         stack_state: &MemoryStackState<'_, '_, B>,
         address: H160,
@@ -1537,6 +1546,29 @@ mod tests {
 
         assert_eq!(code_hash, code_hash_of(&stack_state.code(address)));
         assert_eq!(stack_state.has_code(address), code_hash != KECCAK_EMPTY);
+        assert_eq!(*stack_state.code_rc(address), stack_state.code(address));
+    }
+
+    #[test]
+    fn code_rc_copies_journaled_code_on_every_read() {
+        let address = H160::from_low_u64_be(1);
+        let new_code = vec![0x60, 0x01, 0x00];
+        let state = BTreeMap::from([(address, account(0, 0, vec![0x42]))]);
+
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(&vicinity, state);
+        let config = Config::osaka();
+        let metadata = StackSubstateMetadata::new(0, &config);
+
+        let mut stack_state = MemoryStackState::new(metadata, &backend);
+        stack_state.set_code(address, new_code.clone());
+        let first = stack_state.code_rc(address);
+        let second = stack_state.code_rc(address);
+
+        // Code set in this transaction is never the allocation another read returns.
+        assert_eq!(*first, new_code);
+        assert_eq!(Rc::strong_count(&first), 1);
+        assert!(!Rc::ptr_eq(&first, &second));
     }
 
     #[test]
