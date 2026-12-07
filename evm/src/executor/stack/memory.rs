@@ -220,7 +220,7 @@ impl<'config> MemoryStackSubstate<'config> {
     ) {
         assert!(self.parent.is_none());
 
-        let mut applies = Vec::new();
+        let mut applies = Vec::with_capacity(self.accounts.len().max(self.deletes.len()));
         let mut accounts = self.accounts.into_iter().peekable();
         let mut slots = self.storages.into_iter().peekable();
 
