@@ -226,10 +226,8 @@ impl<'config> Gasometer<'config> {
         Ok(())
     }
 
-    /// Record refund for `authority` - EIP-7702
-    /// `refunded_accounts` represent count of valid `authority`  accounts.
-    /// Estimate mode records zero, as it does for opcode refunds, so authorization refunds
-    /// do not reduce the gas estimate. Execution mode retains the EIP-7702 refund.
+    /// Records the EIP-7702 refund for eligible authorizations.
+    /// In estimate mode, records zero instead, as it does for opcode refunds.
     ///
     /// ## Errors
     /// Return `ExitError` if `record_refund` operation fails.
@@ -396,10 +394,12 @@ impl<'config> Gasometer<'config> {
         Ok(())
     }
 
-    /// Record opcode stipend.
+    /// Subtracts the child's unused gas from the caller's recorded gas usage.
+    /// Memory expansion charges are unchanged.
     ///
     /// # Errors
-    /// Return `ExitError` that is thrown by gasometer gas calculation errors.
+    /// Preserves an existing error. If `stipend` exceeds the recorded usage excluding
+    /// memory expansion, the meter fails with `OutOfGas`.
     #[inline]
     pub fn record_stipend(&mut self, stipend: u64) -> Result<(), ExitError> {
         event!(RecordStipend {
@@ -407,8 +407,12 @@ impl<'config> Gasometer<'config> {
             snapshot: self.snapshot(),
         });
 
-        self.inner_mut()?.used_gas -= stipend;
-        log_gas!(self, "record_stipent: {}", stipend);
+        let inner = self.inner_mut()?;
+        let Some(used_gas) = inner.used_gas.checked_sub(stipend) else {
+            return Err(self.fail());
+        };
+        inner.used_gas = used_gas;
+        log_gas!(self, "record_stipend: {}", stipend);
         Ok(())
     }
 
@@ -1016,7 +1020,7 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
         Opcode::SSTORE if !is_static => {
             let index = stack.peek_h256(0)?;
             let value = stack.peek_h256(1)?;
-            let net_metering = !config.estimate && config.sstore_gas_metering;
+            let net_metering = config.sstore_gas_metering;
             // EIP-2200: the store needs strictly more than the call stipend, checked before its
             // slot is read.
             if net_metering && config.sstore_revert_under_stipend {
@@ -1252,7 +1256,7 @@ impl Inner<'_> {
                 true,
                 !target_exists,
                 self.config,
-            ),
+            )?,
             GasCost::CallCode {
                 value,
                 target_is_cold,
@@ -1267,7 +1271,7 @@ impl Inner<'_> {
                 false,
                 !target_exists,
                 self.config,
-            ),
+            )?,
             GasCost::DelegateCall {
                 target_is_cold,
                 delegated_designator_is_cold,
@@ -1287,7 +1291,7 @@ impl Inner<'_> {
                 false,
                 !target_exists,
                 self.config,
-            ),
+            )?,
 
             GasCost::Suicide {
                 value,
@@ -1452,8 +1456,8 @@ pub enum GasCost {
     },
     /// Gas cost for `SSTORE`.
     SStore {
-        /// Transaction-entry value for net metering. Legacy and fixed-price estimate
-        /// tariffs ignore this field; opcode pricing supplies zero without reading storage.
+        /// Transaction-entry value for net metering, including in estimate mode.
+        /// Legacy pricing supplies zero without reading original storage.
         original: H256,
         /// Current value.
         current: H256,
@@ -1586,6 +1590,27 @@ impl MemoryCost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stipend_can_return_all_opcode_gas_but_not_memory_gas() {
+        let config = Config::prague();
+        let mut meter = Gasometer::new(100, &config);
+        meter.record_cost(20).unwrap();
+        meter
+            .record_dynamic_cost(GasCost::Zero, Some(MemoryCost { offset: 0, len: 32 }))
+            .unwrap();
+        meter.record_stipend(20).unwrap();
+
+        assert_eq!(meter.total_used_gas(), 3);
+        assert_eq!(meter.gas(), 97);
+
+        let excess = meter.record_stipend(1);
+
+        assert_eq!(excess, Err(ExitError::OutOfGas));
+        assert_eq!(meter.gas(), 0);
+        assert_eq!(meter.total_used_gas(), 100);
+        assert_eq!(meter.record_stipend(0), Err(ExitError::OutOfGas));
+    }
 
     #[test]
     fn code_deposit_pricing_and_charging_share_the_boundary() {
