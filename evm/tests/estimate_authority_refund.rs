@@ -1,4 +1,4 @@
-//! EIP-7702 authorization refunds must not reduce the estimate below intrinsic gas.
+//! EIP-7702 refunds reduce ordinary usage, but not the gross gas used for estimation.
 
 use std::collections::BTreeMap;
 
@@ -45,9 +45,11 @@ fn run(estimate: bool, existing_authority: bool, gas_limit: u64) -> (ExitReason,
         (TARGET, account(1, vec![Opcode::STOP.as_u8()])),
     ]);
     let nonce = u64::from(existing_authority);
+
     if existing_authority {
         accounts.insert(AUTHORITY, account(nonce, Vec::new()));
     }
+
     let backend = MemoryBackend::new(&vicinity, accounts);
     let state = MemoryStackState::new(StackSubstateMetadata::new(gas_limit, &config), &backend);
     let mut executor = StackExecutor::new_with_precompiles(state, &config, &());
@@ -63,6 +65,7 @@ fn run(estimate: bool, existing_authority: bool, gas_limit: u64) -> (ExitReason,
         Vec::new(),
         vec![authorization],
     );
+
     if reason.is_succeed() {
         assert_eq!(executor.state().code(AUTHORITY), expected_code);
         assert_eq!(
@@ -70,34 +73,30 @@ fn run(estimate: bool, existing_authority: bool, gas_limit: u64) -> (ExitReason,
             U256::from(nonce + 1)
         );
     }
+
     (reason, executor.used_gas())
 }
 
 #[test]
-fn authorization_refund_does_not_make_the_estimate_insufficient() {
-    for existing_authority in [false, true] {
-        let (reason, estimate) = run(true, existing_authority, 100_000);
-        assert!(reason.is_succeed(), "{reason:?}");
-        assert_eq!(estimate, INTRINSIC_GAS);
+fn estimation_uses_gross_gas_for_new_and_existing_authorities() {
+    // (46,000 + 2,300) * 64 / 63, rounded down.
+    let quote = 49_066;
 
-        let (reason, execution_used) = run(false, existing_authority, 100_000);
-        assert!(reason.is_succeed(), "{reason:?}");
-        // The 12,500 authorization refund is capped at one fifth of the 46,000 spent.
-        let expected = if existing_authority {
-            36_800
-        } else {
-            INTRINSIC_GAS
-        };
-        assert_eq!(execution_used, expected);
+    // Only the existing authority earns a refund, capped at one fifth of 46,000.
+    for (existing_authority, charged) in [(false, INTRINSIC_GAS), (true, 36_800)] {
+        for gas_limit in [INTRINSIC_GAS, 100_000] {
+            let normal = run(false, existing_authority, gas_limit);
+            let estimate = run(true, existing_authority, gas_limit);
 
-        let (reason, used) = run(false, existing_authority, estimate);
-        assert!(reason.is_succeed(), "{reason:?}");
-        assert_eq!(used, execution_used);
-
-        if existing_authority {
-            // Refunded usage is not an admissible limit: refunds cannot fund intrinsic gas.
-            let (reason, _) = run(false, true, execution_used);
-            assert_eq!(reason, ExitReason::Error(ExitError::OutOfGas));
+            assert!(normal.0.is_succeed(), "{:?}", normal.0);
+            assert_eq!(normal.1, charged);
+            assert_eq!(estimate.0, normal.0);
+            assert_eq!(estimate.1, quote.min(gas_limit));
         }
     }
+
+    // The refund is credited after execution and cannot fund intrinsic gas.
+    let (reason, _) = run(false, true, 36_800);
+
+    assert_eq!(reason, ExitReason::Error(ExitError::OutOfGas));
 }

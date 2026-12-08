@@ -45,5 +45,11 @@ jobs:
       - name: Build NoStd
         run: cargo build --no-default-features
 
+      - name: Test SCALE wire compatibility with std
+        run: cargo test -p aurora-evm --features with-codec --test exit_error_codec
+
+      - name: Test SCALE wire compatibility without default features
+        run: cargo test -p aurora-evm --no-default-features --features with-codec --test exit_error_codec
+
       - name: Build for feature (tracing & serde)
         run: cargo build --features tracing,with-serde
