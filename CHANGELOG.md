@@ -16,6 +16,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `Apply::Modify::code` is now `Option<ApplyCode>`. Producers use
+  `Some(bytes.into())` to replace code, including clearing it, or `None` to preserve it.
+  Producers holding a `JournalCode` use `into_apply_code()` to preserve its cached hash.
+  Consumers storing a code hash should use `into_parts()` to take both bytes and hash,
+  reusing any journal hash instead of computing it again. Byte-only consumers use
+  `as_bytes()` or `into_bytes()` without forcing a hash. External producers cannot
+  supply an unchecked hash.
+- Committing nested memory frames merges storage and access lists without rebuilding a
+  large parent for each small child. Exporting the journal walks accounts and slots in order.
+- **Breaking (tracing):** A rejected opcode now emits `StepResult(Exit)`.
+  `StepResult(Trap)` is a handoff, not completion: record one opcode result on the new
+  `TrapResult` event after runtime handling, including storage access and nested calls.
+  Update exhaustive event matches: attach storage events to the pending instruction,
+  not a second trace row. Track frame depth from executor call/create and exit events.
+  Falling off the end of bytecode still produces no synthetic STOP row.
 - **Breaking:** `Config::max_refund_quotient` is now a `NonZeroU64`. Custom schedules must
   supply a positive divisor; preset refund caps are unchanged.
 - **Breaking (custom schedules only):** A value CALL or CALLCODE must cover
@@ -29,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it is not a gas bill or a guaranteed limit.
 - **Breaking:** `MemoryStackAccount::code` is now `JournalCode`, the journal's code override.
   `JournalCode::default()` keeps the backend code; `bytes.into()` installs the bytes, and
-  empty bytes clear the code. `Apply::Modify::code` remains `Option<Vec<u8>>`.
+  empty bytes clear the code.
   `MemoryStackAccount`, `MemoryStackSubstate`, and `MemoryStackState` no longer implement
   `Send` or `Sync`.
 - Memory stack frames share the immutable bytes and lazy hash of each installed code version.
@@ -83,6 +98,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- If resuming a parent after CALL or CREATE fails, the executor now closes that frame
+  through the normal exit path instead of returning with frames still open. Fatal subcalls
+  discard all affected frames; a precompile cannot turn them into success, revert, or
+  a normal CALL failure.
 - Restore `with-codec` builds: SCALE index 15 remains `InvalidCode`, 16 remains
   `CreateContractStartingWithEF`, and `UsizeOverflow` uses the distinct index 17.
 - Direct `Gasometer::record_stipend` calls cannot return more gas than was charged: the excess

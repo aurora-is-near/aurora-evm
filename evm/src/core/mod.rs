@@ -65,7 +65,8 @@ pub trait InterpreterHandler {
         address: &H160,
     ) -> Result<(), ExitError>;
 
-    // Only invoked for tracing
+    /// Reports each fetched opcode's core result, including a failure from
+    /// `before_bytecode`. A trap hands the opcode to the host for execution.
     #[cfg(feature = "tracing")]
     fn after_bytecode(&mut self, result: &Result<(), Capture<ExitReason, Trap>>, machine: &Machine);
 }
