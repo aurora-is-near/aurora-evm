@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Committing nested memory frames merges storage and access lists without rebuilding a
+  large parent for each small child. Exporting the journal walks accounts and slots in order.
 - **Breaking (tracing):** A rejected opcode now emits `StepResult(Exit)`.
   `StepResult(Trap)` is a handoff, not completion: record one opcode result on the new
   `TrapResult` event after runtime handling, including storage access and nested calls.

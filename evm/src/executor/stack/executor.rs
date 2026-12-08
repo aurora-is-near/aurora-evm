@@ -203,18 +203,18 @@ impl<'config> StackSubstateMetadata<'config> {
             .record_refund(other.gasometer.refunded_gas())?;
 
         // Merge warmed accounts and storages
-        if let (Some(mut other_accessed), Some(self_accessed)) =
+        if let (Some(other_accessed), Some(self_accessed)) =
             (other.accessed, self.accessed.as_mut())
         {
-            self_accessed
-                .accessed_addresses
-                .append(&mut other_accessed.accessed_addresses);
-            self_accessed
-                .accessed_storage
-                .append(&mut other_accessed.accessed_storage);
-            self_accessed
-                .authority
-                .append(&mut other_accessed.authority);
+            super::merge::union(
+                &mut self_accessed.accessed_addresses,
+                other_accessed.accessed_addresses,
+            );
+            super::merge::union(
+                &mut self_accessed.accessed_storage,
+                other_accessed.accessed_storage,
+            );
+            super::merge::overlay(&mut self_accessed.authority, other_accessed.authority);
         }
 
         Ok(())
