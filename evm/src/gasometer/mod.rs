@@ -67,11 +67,16 @@ macro_rules! try_or_fail {
 }
 
 #[cfg(feature = "tracing")]
+/// A pre-change view of one live gasometer. Refunds do not increase its spendable balance.
 #[derive(Debug, Copy, Clone)]
 pub struct Snapshot {
+    /// Initial gas of this meter, not necessarily the transaction limit.
     pub gas_limit: u64,
+    /// Cumulative memory expansion gas already charged.
     pub memory_gas: u64,
+    /// Recorded charges less credits for unused child gas, excluding memory expansion.
     pub used_gas: u64,
+    /// Accumulated signed refund before transaction-level caps.
     pub refunded_gas: i64,
 }
 

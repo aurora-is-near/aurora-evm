@@ -14,6 +14,10 @@ use aurora_evm::executor::stack::{
 use aurora_evm::{Config, Context, ExitError, ExitReason, ExitSucceed, Opcode, Transfer};
 use primitive_types::{H160, H256, U256};
 
+#[cfg(feature = "tracing")]
+#[path = "precompile_subcall/frame_gas.rs"]
+mod frame_gas;
+
 type PrecompileResult = Result<PrecompileOutput, PrecompileFailure>;
 
 #[path = "precompile_subcall/fatal.rs"]
