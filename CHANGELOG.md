@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `GasCost` is now non-exhaustive. `GasCost::Call::new_account_charged`
+  replaces `target_exists`: set it when the new-account surcharge is due, not when the
+  target exists. `CALL` pricing records `ExternalOperation::IsEmpty` and queries the
+  target only when its status can affect that surcharge. `CALLCODE`, `DELEGATECALL`,
+  and `STATICCALL` no longer carry `target_exists` or record `IsEmpty` during pricing.
+  Ethereum gas charges are unchanged.
 - **Breaking:** `Apply::Modify::code` is now `Option<ApplyCode>`. Producers use
   `Some(bytes.into())` to replace code, including clearing it, or `None` to preserve it.
   Producers holding a `JournalCode` use `into_apply_code()` to preserve its cached hash.

@@ -1951,7 +1951,8 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
             gas: gas_limit.map_or(U256_ZERO, U256::from),
             target_is_cold,
             delegated_designator_is_cold,
-            target_exists: self.executor.exists(code_address),
+            new_account_charged: gasometer::call_checks_account(value, self.executor.config)
+                && !self.executor.exists(code_address),
         };
         if let Err(error) = self
             .executor
