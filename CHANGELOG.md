@@ -14,6 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `Config::max_refund_quotient` is now a `NonZeroU64`. Custom schedules must
+  supply a positive divisor; preset refund caps are unchanged.
+- **Breaking (custom schedules only):** A value CALL or CALLCODE must cover
+  `Config::call_stipend` from its own opcode charge, in ordinary execution and in estimate
+  mode; otherwise it fails with `OutOfGas`. Presets are unaffected: their stipend of 2,300 is
+  below the 9,000 charged for a value transfer.
+- **Breaking (estimate mode only):** Frames use ordinary SSTORE pricing and gas forwarding.
+  `StackExecutor::used_gas()` now reports an optimistic candidate: take the larger of gross
+  gas and the calldata floor, add the configured stipend, scale by 64/63 and cap at the root
+  gas limit. Refunds do not reduce the candidate. Verify it by re-executing on the same state;
+  it is not a gas bill or a guaranteed limit.
 - **Breaking:** `MemoryStackAccount::code` is now `JournalCode`, the journal's code override.
   `JournalCode::default()` keeps the backend code; `bytes.into()` installs the bytes, and
   empty bytes clear the code. `Apply::Modify::code` remains `Option<Vec<u8>>`.
@@ -24,8 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Explicitly cleared code needs no allocation and returns the known empty hash.
 - **Breaking:** `Backend::original_storage` now returns `H256` instead of `Option<H256>`.
   Transaction-entry snapshots may return `self.storage(address, index)`; journaled backends
-  must return the original, not the current slot value. Legacy and fixed-price estimate
-  SSTOREs skip this read.
+  must return the original, not the current slot value. Only legacy SSTORE pricing skips this read.
 - **Breaking:** `Config` adds `has_static_call` and `create_fails_on_code_deposit_oog`.
   Exhaustive struct literals must supply both fields; existing preset constructors set
   them according to the corresponding EIP-214 and EIP-2 rules.
@@ -68,6 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through the normal exit path instead of returning with frames still open. Fatal subcalls
   discard all affected frames; a precompile cannot turn them into success, revert, or
   a normal CALL failure.
+- Restore `with-codec` builds: SCALE index 15 remains `InvalidCode`, 16 remains
+  `CreateContractStartingWithEF`, and `UsizeOverflow` uses the distinct index 17.
+- Direct `Gasometer::record_stipend` calls cannot return more gas than was charged: the excess
+  fails the gasometer with `OutOfGas` instead of underflowing the gas used.
 - With a finite `Config::memory_limit`, `Memory::resize_offset` and `Memory::resize_end`
   now return `OutOfGas` if the word-rounded end exceeds the cap. An opcode exceeding
   the cap on a read or write halts its frame with `OutOfGas` instead
@@ -118,11 +132,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The check covers the cost known before the access (Yellow Paper `C_EXTRA` without
   `C_NEW`, the cold beneficiary access, the EIP-2200 stipend rule); execution outcomes and
   gas are unchanged, and the public `Handler` trait is unchanged.
-- In estimate mode (`Config::estimate`), a `CALL`-family or `CREATE`-family operation offers
-  the callee 63/64 of the remaining gas after charging the caller's retained sixty-fourth, as
-  in execution mode. Before, the cap was the remaining gas before that charge, so with 64 gas
-  or more remaining, a `CALL` requesting more than 63/64 of it, and every `CREATE` or precompile
-  subcall with no explicit gas limit, which forward all of it, failed with `OutOfGas`.
+- Estimate mode applies the same EIP-150 forwarding cap as ordinary execution. Previously,
+  requests above the cap, including `CREATE` and precompile subcalls with no explicit gas limit,
+  could fail with `OutOfGas` instead of forwarding the capped amount.
 - In estimate mode (`Config::estimate`), EIP-7702 authorization refunds no longer reduce
   the reported gas usage. Previously, authorizing an existing account could produce an
   estimate below the transaction's intrinsic gas requirement. Execution-mode refunds and

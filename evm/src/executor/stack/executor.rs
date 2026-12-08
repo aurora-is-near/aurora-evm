@@ -867,8 +867,12 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         }
     }
 
-    /// Get used gas for the current executor, given the price.
+    /// Returns the transaction's used gas, or a candidate limit when [`Config::estimate`] is set.
     pub fn used_gas(&self) -> u64 {
+        if self.config.estimate {
+            return self.candidate_gas_limit();
+        }
+
         // Avoid uncontrolled `u64` casting
         let refunded_gas =
             u64::try_from(self.state.metadata().gasometer.refunded_gas()).unwrap_or_default();
@@ -888,7 +892,22 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         }
     }
 
+    /// An initial limit for the caller to verify by replay. Refunds cannot fund execution.
+    fn candidate_gas_limit(&self) -> u64 {
+        let gasometer = &self.state.metadata().gasometer;
+        let total = gasometer.total_used_gas();
+        let base = if self.config.has_floor_gas {
+            total.max(gasometer.floor_gas())
+        } else {
+            total
+        };
+        let padded = base.saturating_add(self.config.call_stipend);
+        // floor(padded * 64 / 63), without overflowing the intermediate product.
+        min(padded.saturating_add(padded / 63), gasometer.gas_limit())
+    }
+
     /// Get fee needed for the current executor, given the price.
+    /// Multiplies [`Self::used_gas`] by the price; in estimate mode this is a quote, not a bill.
     pub fn fee(&self, price: U256) -> U256 {
         let used_gas = self.used_gas();
         U256::from(used_gas).saturating_mul(price)
@@ -1079,8 +1098,6 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
     ///
     /// The callee is offered the requested gas, capped at what the caller may forward: all of
     /// its remaining gas, or 63/64 of it from EIP-150 on (Yellow Paper `L(n) = n - floor(n / 64)`).
-    /// In estimate mode the sixty-fourth the caller keeps is charged to it first, so the gas
-    /// used is a sufficient gas limit for execution.
     fn calc_gas_limit_and_record(
         &mut self,
         target_gas: Option<u64>,
@@ -1088,12 +1105,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
     ) -> Result<u64, ExitError> {
         let initial_after_gas = self.state.metadata().gasometer.gas();
         let after_gas = if take_l64 && self.config.call_l64_after_gas {
-            let capped = l64(initial_after_gas);
-            if self.config.estimate {
-                let diff = initial_after_gas - capped;
-                self.state.metadata_mut().gasometer.record_cost(diff)?;
-            }
-            capped
+            l64(initial_after_gas)
         } else {
             initial_after_gas
         };
