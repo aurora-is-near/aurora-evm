@@ -1,4 +1,4 @@
-use crate::backend::{code_hash_of, Apply, Backend, Basic, Log, KECCAK_EMPTY};
+use crate::backend::{code_hash_of, Apply, ApplyCode, Backend, Basic, Log, KECCAK_EMPTY};
 use crate::core::utils::{U256_ONE, U256_ZERO, U64_MAX};
 use crate::executor::stack::executor::{
     Accessed, Authorization, StackState, StackSubstateMetadata,
@@ -127,7 +127,7 @@ impl JournalCode {
         }
     }
 
-    /// Converts the record into the `code` field of [`Apply::Modify`].
+    /// Takes the recorded bytes without hashing them.
     ///
     /// Returns `None` for [`NotSet`](Self::NotSet), which leaves the backend code as is,
     /// `Some` of an empty vector for [`Empty`](Self::Empty), which clears it, and the
@@ -135,13 +135,23 @@ impl JournalCode {
     /// last handle to the version and copied when another handle still shares it.
     #[must_use]
     pub fn into_bytes(self) -> Option<Vec<u8>> {
+        self.into_apply_code().map(ApplyCode::into_bytes)
+    }
+
+    /// Exports this override for [`Apply::Modify`] without computing a hash.
+    /// An unset override yields `None`; an explicit clear yields empty code.
+    /// Non-empty code carries its cached hash, if any, and is copied only if still shared.
+    #[must_use]
+    pub fn into_apply_code(self) -> Option<ApplyCode> {
         match self {
             Self::NotSet => None,
-            Self::Empty => Some(Vec::new()),
-            Self::Bytecode(code) => Some(match Rc::try_unwrap(code) {
-                Ok(owned) => owned.code,
-                Err(shared) => shared.code.clone(),
-            }),
+            Self::Empty => Some(Vec::new().into()),
+            Self::Bytecode(code) => {
+                let cached_hash = code.hash.get().copied();
+                let bytes = Rc::try_unwrap(code)
+                    .map_or_else(|shared| shared.code.clone(), |owned| owned.code);
+                Some(ApplyCode::from_parts(bytes, cached_hash))
+            }
         }
     }
 }
@@ -248,7 +258,7 @@ impl<'config> MemoryStackSubstate<'config> {
             applies.push(Apply::Modify {
                 address,
                 basic: account.basic,
-                code: account.code.into_bytes(),
+                code: account.code.into_apply_code(),
                 storage: storage.collect::<Vec<_>>(),
                 // CREATE starts with empty storage (InitCollisionParis).
                 reset_storage: account.reset || self.creates.contains(&address),

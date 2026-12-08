@@ -113,6 +113,54 @@ impl rlp::Decodable for Log {
     }
 }
 
+/// An owned code replacement, including an explicit replacement with empty code.
+///
+/// External producers supply only the bytes. Only the journal can attach a cached
+/// hash, and the bytes cannot be mutated while that hash is attached.
+#[derive(Clone, Debug)]
+pub struct ApplyCode {
+    bytes: Vec<u8>,
+    cached_hash: Option<H256>,
+}
+
+impl ApplyCode {
+    /// Carries the hash, if known, from the same immutable journal version as `bytes`.
+    pub(crate) const fn from_parts(bytes: Vec<u8>, cached_hash: Option<H256>) -> Self {
+        Self { bytes, cached_hash }
+    }
+
+    /// Borrows the code without hashing it.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Takes the code without hashing it.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    /// Takes the code and its Keccak-256 hash. Only a cache miss on non-empty code
+    /// requires hashing; clearing code always yields [`KECCAK_EMPTY`].
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<u8>, H256) {
+        let hash = self
+            .cached_hash
+            .unwrap_or_else(|| code_hash_of(&self.bytes));
+        (self.bytes, hash)
+    }
+}
+
+impl From<Vec<u8>> for ApplyCode {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            cached_hash: None,
+        }
+    }
+}
+
 /// Apply state operation.
 #[derive(Clone, Debug)]
 pub enum Apply<I> {
@@ -122,8 +170,8 @@ pub enum Apply<I> {
         address: H160,
         /// Basic information of the address.
         basic: Basic,
-        /// Code. `None` means leaving it unchanged.
-        code: Option<Vec<u8>>,
+        /// Replaces code and hash together. `None` leaves both unchanged.
+        code: Option<ApplyCode>,
         /// Storage iterator.
         storage: I,
         /// Whether storage should be wiped empty before applying the storage
