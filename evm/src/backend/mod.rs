@@ -125,7 +125,7 @@ pub struct ApplyCode {
 
 impl ApplyCode {
     /// Carries the hash, if known, from the same immutable journal version as `bytes`.
-    pub(crate) const fn from_journal(bytes: Vec<u8>, cached_hash: Option<H256>) -> Self {
+    pub(crate) const fn from_parts(bytes: Vec<u8>, cached_hash: Option<H256>) -> Self {
         Self { bytes, cached_hash }
     }
 

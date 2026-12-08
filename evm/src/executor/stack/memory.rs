@@ -150,7 +150,7 @@ impl JournalCode {
                 let cached_hash = code.hash.get().copied();
                 let bytes = Rc::try_unwrap(code)
                     .map_or_else(|shared| shared.code.clone(), |owned| owned.code);
-                Some(ApplyCode::from_journal(bytes, cached_hash))
+                Some(ApplyCode::from_parts(bytes, cached_hash))
             }
         }
     }
