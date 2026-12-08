@@ -566,13 +566,10 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
                     inner_runtime.finish_call(reason, return_data)
                 }
             };
-            // Early exit if passing on the result caused an error
+            // A failed continuation halts the parent, not the executor. The next iteration
+            // closes that frame through the same cleanup and tracing path as any other exit.
             if let Err(e) = maybe_error {
-                #[cfg(feature = "tracing")]
-                for ancestor in call_stack.iter_mut().rev() {
-                    ancestor.inner.trace_step_result(Err(&e));
-                }
-                return (e, None, Vec::new());
+                inner_runtime.exit(e);
             }
         }
     }
@@ -870,8 +867,12 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         }
     }
 
-    /// Get used gas for the current executor, given the price.
+    /// Returns the transaction's used gas, or a candidate limit when [`Config::estimate`] is set.
     pub fn used_gas(&self) -> u64 {
+        if self.config.estimate {
+            return self.candidate_gas_limit();
+        }
+
         // Avoid uncontrolled `u64` casting
         let refunded_gas =
             u64::try_from(self.state.metadata().gasometer.refunded_gas()).unwrap_or_default();
@@ -891,7 +892,22 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         }
     }
 
+    /// An initial limit for the caller to verify by replay. Refunds cannot fund execution.
+    fn candidate_gas_limit(&self) -> u64 {
+        let gasometer = &self.state.metadata().gasometer;
+        let total = gasometer.total_used_gas();
+        let base = if self.config.has_floor_gas {
+            total.max(gasometer.floor_gas())
+        } else {
+            total
+        };
+        let padded = base.saturating_add(self.config.call_stipend);
+        // floor(padded * 64 / 63), without overflowing the intermediate product.
+        min(padded.saturating_add(padded / 63), gasometer.gas_limit())
+    }
+
     /// Get fee needed for the current executor, given the price.
+    /// Multiplies [`Self::used_gas`] by the price; in estimate mode this is a quote, not a bill.
     pub fn fee(&self, price: U256) -> U256 {
         let used_gas = self.used_gas();
         U256::from(used_gas).saturating_mul(price)
@@ -1082,8 +1098,6 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
     ///
     /// The callee is offered the requested gas, capped at what the caller may forward: all of
     /// its remaining gas, or 63/64 of it from EIP-150 on (Yellow Paper `L(n) = n - floor(n / 64)`).
-    /// In estimate mode the sixty-fourth the caller keeps is charged to it first, so the gas
-    /// used is a sufficient gas limit for execution.
     fn calc_gas_limit_and_record(
         &mut self,
         target_gas: Option<u64>,
@@ -1091,12 +1105,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
     ) -> Result<u64, ExitError> {
         let initial_after_gas = self.state.metadata().gasometer.gas();
         let after_gas = if take_l64 && self.config.call_l64_after_gas {
-            let capped = l64(initial_after_gas);
-            if self.config.estimate {
-                let diff = initial_after_gas - capped;
-                self.state.metadata_mut().gasometer.record_cost(diff)?;
-            }
-            capped
+            l64(initial_after_gas)
         } else {
             initial_after_gas
         };
@@ -1285,14 +1294,22 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             }
         }
 
-        if let Some(result) = self.precompile_set.execute(&mut StackExecutorHandle {
+        let precompiles = self.precompile_set;
+        let mut handle = StackExecutorHandle {
             executor: self,
             code_address,
             input: &input,
             gas_limit: Some(gas_limit),
             context: &context,
             is_static: frame_is_static,
-        }) {
+            subcall_fatal: None,
+        };
+        let result = precompiles.execute(&mut handle);
+        // Even a precompile that ignores its subcall's result cannot mask a fatal exit.
+        let result = handle.subcall_fatal.map_or(result, |exit_status| {
+            Some(Err(PrecompileFailure::Fatal { exit_status }))
+        });
+        if let Some(result) = result {
             // A precompile cannot turn a failed gas charge into success or a revert.
             let result = match (result, self.state.metadata().gasometer.check()) {
                 (Ok(_) | Err(PrecompileFailure::Revert { .. }), Err(exit_status)) => {
@@ -1874,6 +1891,7 @@ struct StackExecutorHandle<'inner, 'config, 'precompiles, S, P> {
     gas_limit: Option<u64>,
     context: &'inner Context,
     is_static: bool,
+    subcall_fatal: Option<ExitFatal>,
 }
 
 impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
@@ -1896,6 +1914,9 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
         is_static: bool,
         context: &Context,
     ) -> (ExitReason, Vec<u8>) {
+        if let Some(fatal) = &self.subcall_fatal {
+            return (ExitReason::Fatal(fatal.clone()), Vec::new());
+        }
         let value = transfer
             .as_ref()
             .map_or(U256_ZERO, |transfer| transfer.value);
@@ -1952,7 +1973,7 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
         });
 
         // Perform the subcall
-        match Handler::call(
+        let result = match Handler::call(
             self.executor,
             code_address,
             transfer,
@@ -1974,7 +1995,12 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
                     self.executor.execute_with_call_stack(&mut call_stack);
                 emit_exit!(reason, return_data)
             }
+        };
+        if let ExitReason::Fatal(fatal) = &result.0 {
+            self.executor.state.metadata_mut().gasometer.fail();
+            self.subcall_fatal = Some(fatal.clone());
         }
+        result
     }
 
     /// Record cost to the Runtime gasometer.
@@ -1993,6 +2019,10 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
         proof_size: Option<u64>,
         storage_growth: Option<u64>,
     ) -> Result<(), ExitError> {
+        // The same stop signal as in `log`; the fatal reason replaces it.
+        if self.subcall_fatal.is_some() {
+            return Err(ExitError::OutOfGas);
+        }
         self.executor
             .state
             .record_external_cost(ref_time, proof_size, storage_growth)
@@ -2000,6 +2030,9 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
 
     /// Refund Substrate specific cost.
     fn refund_external_cost(&mut self, ref_time: Option<u64>, proof_size: Option<u64>) {
+        if self.subcall_fatal.is_some() {
+            return;
+        }
         self.executor
             .state
             .refund_external_cost(ref_time, proof_size);
@@ -2012,6 +2045,12 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
 
     /// Record a log.
     fn log(&mut self, address: H160, topics: Vec<H256>, data: Vec<u8>) -> Result<(), ExitError> {
+        // After a fatal subcall this error only tells the precompile to stop: the executor
+        // replaces whatever it returns with the fatal reason. `ExitError` has no fatal
+        // variant, so this matches what the failed gasometer returns from `record_cost`.
+        if self.subcall_fatal.is_some() {
+            return Err(ExitError::OutOfGas);
+        }
         Handler::log(self.executor, address, topics, data)
     }
 
