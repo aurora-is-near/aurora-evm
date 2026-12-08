@@ -74,6 +74,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- If resuming a parent after CALL or CREATE fails, the executor now closes that frame
+  through the normal exit path instead of returning with frames still open. Fatal subcalls
+  discard all affected frames; a precompile cannot turn them into success, revert, or
+  a normal CALL failure.
 - Restore `with-codec` builds: SCALE index 15 remains `InvalidCode`, 16 remains
   `CreateContractStartingWithEF`, and `UsizeOverflow` uses the distinct index 17.
 - Direct `Gasometer::record_stipend` calls cannot return more gas than was charged: the excess
