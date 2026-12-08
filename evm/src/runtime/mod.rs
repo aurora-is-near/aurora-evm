@@ -36,6 +36,7 @@ pub use self::context::{CallScheme, Context, CreateScheme};
 pub use self::handler::{Handler, Transfer};
 pub use self::interrupt::{Resolve, ResolveCall, ResolveCreate};
 
+use core::num::NonZeroU64;
 use prelude::*;
 use primitive_types::H160;
 
@@ -48,6 +49,8 @@ pub struct Runtime {
     return_data_len: usize,
     return_data_offset: usize,
     context: Context,
+    #[cfg(feature = "tracing")]
+    opcode_awaiting_result: Option<Opcode>,
 }
 
 impl Runtime {
@@ -66,6 +69,8 @@ impl Runtime {
             return_data_len: 0,
             return_data_offset: 0,
             context,
+            #[cfg(feature = "tracing")]
+            opcode_awaiting_result: None,
         }
     }
 
@@ -73,6 +78,11 @@ impl Runtime {
     #[must_use]
     pub const fn machine(&self) -> &Machine {
         &self.machine
+    }
+
+    /// Halt a suspended runtime without executing its next opcode.
+    pub(crate) fn exit(&mut self, reason: ExitReason) {
+        self.machine.exit(reason);
     }
 
     /// Get a reference to the execution context.
@@ -93,22 +103,48 @@ impl Runtime {
                 Err(Capture::Exit(e)) => {
                     return Capture::Exit(e);
                 }
-                Err(Capture::Trap(opcode)) => match eval::eval(self, opcode, handler) {
-                    eval::Control::Continue => (),
-                    eval::Control::CallInterrupt(interrupt) => {
-                        let resolve = ResolveCall::new(self);
-                        return Capture::Trap(Resolve::Call(interrupt, resolve));
+                Err(Capture::Trap(opcode)) => {
+                    let control = eval::eval(self, opcode, handler);
+                    #[cfg(feature = "tracing")]
+                    self.trace_dispatch(opcode, &control);
+                    match control {
+                        eval::Control::Continue => (),
+                        eval::Control::CallInterrupt(interrupt) => {
+                            let resolve = ResolveCall::new(self);
+                            return Capture::Trap(Resolve::Call(interrupt, resolve));
+                        }
+                        eval::Control::CreateInterrupt(interrupt) => {
+                            let resolve = ResolveCreate::new(self);
+                            return Capture::Trap(Resolve::Create(interrupt, resolve));
+                        }
+                        eval::Control::Exit(exit) => {
+                            self.machine.exit(exit.clone());
+                            return Capture::Exit(exit);
+                        }
                     }
-                    eval::Control::CreateInterrupt(interrupt) => {
-                        let resolve = ResolveCreate::new(self);
-                        return Capture::Trap(Resolve::Create(interrupt, resolve));
-                    }
-                    eval::Control::Exit(exit) => {
-                        self.machine.exit(exit.clone());
-                        return Capture::Exit(exit);
-                    }
-                },
+                }
             }
+        }
+    }
+
+    #[cfg(feature = "tracing")]
+    fn trace_dispatch<H: Handler>(&mut self, opcode: Opcode, control: &eval::Control<H>) {
+        let result = match control {
+            eval::Control::Continue => Ok(()),
+            eval::Control::Exit(reason) => Err(reason),
+            eval::Control::CallInterrupt(_) | eval::Control::CreateInterrupt(_) => {
+                self.opcode_awaiting_result = Some(opcode);
+                return;
+            }
+        };
+        event!(TrapResult { opcode, result });
+    }
+
+    /// Close a suspended CALL or CREATE when the caller resumes or aborts.
+    #[cfg(feature = "tracing")]
+    pub(crate) fn trace_step_result(&mut self, result: Result<(), &ExitReason>) {
+        if let Some(opcode) = self.opcode_awaiting_result.take() {
+            event!(TrapResult { opcode, result });
         }
     }
 
@@ -120,7 +156,10 @@ impl Runtime {
         address: Option<H160>,
         return_data: Vec<u8>,
     ) -> Result<(), ExitReason> {
-        eval::finish_create(self, reason, address, return_data)
+        let result = eval::finish_create(self, reason, address, return_data);
+        #[cfg(feature = "tracing")]
+        self.trace_step_result(result.as_ref().copied());
+        result
     }
 
     /// # Errors
@@ -130,13 +169,16 @@ impl Runtime {
         reason: ExitReason,
         return_data: Vec<u8>,
     ) -> Result<(), ExitReason> {
-        eval::finish_call(
+        let result = eval::finish_call(
             self,
             self.return_data_len,
             self.return_data_offset,
             reason,
             return_data,
-        )
+        );
+        #[cfg(feature = "tracing")]
+        self.trace_step_result(result.as_ref().copied());
+        result
     }
 }
 
@@ -154,8 +196,8 @@ pub struct Config {
     pub gas_sstore_reset: u64,
     /// Gas paid for sstore refund.
     pub refund_sstore_clears: i64,
-    /// EIP-3529
-    pub max_refund_quotient: u64,
+    /// Maximum refundable share of gross gas: one half before EIP-3529, one fifth after.
+    pub max_refund_quotient: NonZeroU64,
     /// Gas paid for BALANCE opcode.
     pub gas_balance: u64,
     /// Gas paid for SLOAD opcode.
@@ -221,7 +263,7 @@ pub struct Config {
     pub create_contract_limit: Option<usize>,
     /// EIP-3860, maximum size limit of `init_code`.
     pub max_initcode_size: Option<usize>,
-    /// Call stipend.
+    /// Gas granted to a value CALL or CALLCODE. The call must cover it from its opcode cost.
     pub call_stipend: u64,
     /// Has delegate call.
     pub has_delegate_call: bool,
@@ -249,12 +291,13 @@ pub struct Config {
     pub has_base_fee: bool,
     /// Has PUSH0 opcode. See [EIP-3855](https://github.com/ethereum/EIPs/blob/master/EIPS/eip-3855.md)
     pub has_push0: bool,
-    /// Whether the gasometer is running in estimate mode.
+    /// Report an optimistic gas limit from [`StackExecutor::used_gas`](crate::executor::stack::StackExecutor::used_gas).
+    /// Opcode pricing and gas forwarding are unchanged. The candidate starts from the greater
+    /// of gross gas used and the calldata floor, adds the call stipend, then scales by 64/63.
+    /// It ignores refunds and is capped at the root gasometer's limit.
     ///
-    /// In estimate mode the gas accounting is pessimistic, so that the gas used by a run is a
-    /// sufficient gas limit for the same execution: refunds are not counted, `SSTORE` is charged
-    /// its highest cost, and at every call or creation the caller is charged the sixty-fourth
-    /// of its remaining gas that it keeps.
+    /// After a successful run, verify the candidate by executing normally on the same initial
+    /// state. If it fails, keep the original successful limit as the upper bound.
     pub estimate: bool,
     /// Has BLOBBASEFEE. See [EIP-7516](https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7516.md)
     pub has_blob_base_fee: bool,
@@ -281,6 +324,9 @@ pub struct Config {
 }
 
 impl Config {
+    const LEGACY_REFUND_QUOTIENT: NonZeroU64 = NonZeroU64::new(2).unwrap();
+    const EIP_3529_REFUND_QUOTIENT: NonZeroU64 = NonZeroU64::new(5).unwrap();
+
     /// Frontier hard fork configuration.
     #[must_use]
     pub const fn frontier() -> Self {
@@ -293,7 +339,7 @@ impl Config {
             gas_sstore_set: 20000,
             gas_sstore_reset: 5000,
             refund_sstore_clears: 15000,
-            max_refund_quotient: 2,
+            max_refund_quotient: Self::LEGACY_REFUND_QUOTIENT,
             gas_suicide: 0,
             gas_suicide_new_account: 0,
             gas_call: 40,
@@ -361,7 +407,7 @@ impl Config {
             gas_sstore_set: 20000,
             gas_sstore_reset: 5000,
             refund_sstore_clears: 15000,
-            max_refund_quotient: 2,
+            max_refund_quotient: Self::LEGACY_REFUND_QUOTIENT,
             gas_suicide: 5000,
             gas_suicide_new_account: 25000,
             gas_call: 700,
@@ -495,7 +541,11 @@ impl Config {
         } else {
             15000
         };
-        let max_refund_quotient = if decrease_clears_refund { 5 } else { 2 };
+        let max_refund_quotient = if decrease_clears_refund {
+            Self::EIP_3529_REFUND_QUOTIENT
+        } else {
+            Self::LEGACY_REFUND_QUOTIENT
+        };
 
         Self {
             gas_ext_code: 0,
