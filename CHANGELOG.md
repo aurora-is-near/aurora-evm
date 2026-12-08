@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (tracing):** A rejected opcode now emits `StepResult(Exit)`.
+  `StepResult(Trap)` is a handoff, not completion: record one opcode result on the new
+  `TrapResult` event after runtime handling, including storage access and nested calls.
+  Update exhaustive event matches: attach storage events to the pending instruction,
+  not a second trace row. Track frame depth from executor call/create and exit events.
+  Falling off the end of bytecode still produces no synthetic STOP row.
 - **Breaking:** `Config::max_refund_quotient` is now a `NonZeroU64`. Custom schedules must
   supply a positive divisor; preset refund caps are unchanged.
 - **Breaking (custom schedules only):** A value CALL or CALLCODE must cover

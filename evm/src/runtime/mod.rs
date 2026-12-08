@@ -49,6 +49,8 @@ pub struct Runtime {
     return_data_len: usize,
     return_data_offset: usize,
     context: Context,
+    #[cfg(feature = "tracing")]
+    opcode_awaiting_result: Option<Opcode>,
 }
 
 impl Runtime {
@@ -67,6 +69,8 @@ impl Runtime {
             return_data_len: 0,
             return_data_offset: 0,
             context,
+            #[cfg(feature = "tracing")]
+            opcode_awaiting_result: None,
         }
     }
 
@@ -99,22 +103,48 @@ impl Runtime {
                 Err(Capture::Exit(e)) => {
                     return Capture::Exit(e);
                 }
-                Err(Capture::Trap(opcode)) => match eval::eval(self, opcode, handler) {
-                    eval::Control::Continue => (),
-                    eval::Control::CallInterrupt(interrupt) => {
-                        let resolve = ResolveCall::new(self);
-                        return Capture::Trap(Resolve::Call(interrupt, resolve));
+                Err(Capture::Trap(opcode)) => {
+                    let control = eval::eval(self, opcode, handler);
+                    #[cfg(feature = "tracing")]
+                    self.trace_dispatch(opcode, &control);
+                    match control {
+                        eval::Control::Continue => (),
+                        eval::Control::CallInterrupt(interrupt) => {
+                            let resolve = ResolveCall::new(self);
+                            return Capture::Trap(Resolve::Call(interrupt, resolve));
+                        }
+                        eval::Control::CreateInterrupt(interrupt) => {
+                            let resolve = ResolveCreate::new(self);
+                            return Capture::Trap(Resolve::Create(interrupt, resolve));
+                        }
+                        eval::Control::Exit(exit) => {
+                            self.machine.exit(exit.clone());
+                            return Capture::Exit(exit);
+                        }
                     }
-                    eval::Control::CreateInterrupt(interrupt) => {
-                        let resolve = ResolveCreate::new(self);
-                        return Capture::Trap(Resolve::Create(interrupt, resolve));
-                    }
-                    eval::Control::Exit(exit) => {
-                        self.machine.exit(exit.clone());
-                        return Capture::Exit(exit);
-                    }
-                },
+                }
             }
+        }
+    }
+
+    #[cfg(feature = "tracing")]
+    fn trace_dispatch<H: Handler>(&mut self, opcode: Opcode, control: &eval::Control<H>) {
+        let result = match control {
+            eval::Control::Continue => Ok(()),
+            eval::Control::Exit(reason) => Err(reason),
+            eval::Control::CallInterrupt(_) | eval::Control::CreateInterrupt(_) => {
+                self.opcode_awaiting_result = Some(opcode);
+                return;
+            }
+        };
+        event!(TrapResult { opcode, result });
+    }
+
+    /// Close a suspended CALL or CREATE when the caller resumes or aborts.
+    #[cfg(feature = "tracing")]
+    pub(crate) fn trace_step_result(&mut self, result: Result<(), &ExitReason>) {
+        if let Some(opcode) = self.opcode_awaiting_result.take() {
+            event!(TrapResult { opcode, result });
         }
     }
 
@@ -126,7 +156,10 @@ impl Runtime {
         address: Option<H160>,
         return_data: Vec<u8>,
     ) -> Result<(), ExitReason> {
-        eval::finish_create(self, reason, address, return_data)
+        let result = eval::finish_create(self, reason, address, return_data);
+        #[cfg(feature = "tracing")]
+        self.trace_step_result(result.as_ref().copied());
+        result
     }
 
     /// # Errors
@@ -136,13 +169,16 @@ impl Runtime {
         reason: ExitReason,
         return_data: Vec<u8>,
     ) -> Result<(), ExitReason> {
-        eval::finish_call(
+        let result = eval::finish_call(
             self,
             self.return_data_len,
             self.return_data_offset,
             reason,
             return_data,
-        )
+        );
+        #[cfg(feature = "tracing")]
+        self.trace_step_result(result.as_ref().copied());
+        result
     }
 }
 
