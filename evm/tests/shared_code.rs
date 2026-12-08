@@ -27,6 +27,7 @@ const CALLDATASIZE: u8 = 0x36;
 const CODECOPY: u8 = 0x39;
 const EXTCODESIZE: u8 = 0x3b;
 const EXTCODECOPY: u8 = 0x3c;
+const RETURNDATASIZE: u8 = 0x3d;
 const MLOAD: u8 = 0x51;
 const MSTORE: u8 = 0x52;
 const JUMP: u8 = 0x56;
@@ -224,14 +225,13 @@ enum Step {
     DestructCreatedBy(usize),
 }
 
-/// What a [`Step`] observed: whether the call succeeded and the first word it returned,
-/// zero if it returned nothing.
-type Observed = (bool, U256);
+/// Success flag, full return-data length in bytes, and the first word copied by CALL.
+type Observed = (bool, usize, U256);
+const OBSERVATION_SIZE: usize = 0x60;
 
-/// Straight-line code making every call in turn and returning, per call, its success flag
-/// and the first word of its return data.
+/// Run each call in turn and return one three-word observation per step.
 fn driver(steps: &[Step]) -> Vec<u8> {
-    let returned_word = |step: usize| step * 0x40 + 0x20;
+    let returned_word = |step: usize| step * OBSERVATION_SIZE + 0x40;
     let mut asm = Asm::default();
 
     for (index, step) in steps.iter().enumerate() {
@@ -254,20 +254,30 @@ fn driver(steps: &[Step]) -> Vec<u8> {
                 asm.push_offset(returned_word(*factory_step)).op(MLOAD)
             }
         };
-        asm = asm.op(GAS).op(CALL).push_offset(index * 0x40).op(MSTORE);
+        let base = index * OBSERVATION_SIZE;
+        asm = asm
+            .op(GAS)
+            .op(CALL)
+            .op(RETURNDATASIZE)
+            .push_offset(base + 0x20)
+            .op(MSTORE)
+            .push_offset(base)
+            .op(MSTORE);
     }
 
-    asm.push_offset(steps.len() * 0x40)
+    asm.push_offset(steps.len() * OBSERVATION_SIZE)
         .push(&[0])
         .op(RETURN)
         .build()
 }
 
 fn observed(output: &[u8]) -> Vec<Observed> {
-    assert_eq!(output.len() % 0x40, 0);
+    let (observations, remainder) = output.as_chunks::<OBSERVATION_SIZE>();
 
-    output
-        .chunks(0x40)
+    assert_eq!(remainder, []);
+
+    observations
+        .iter()
         .map(|chunk| {
             let success = U256::from_big_endian(&chunk[..0x20]);
 
@@ -275,24 +285,25 @@ fn observed(output: &[u8]) -> Vec<Observed> {
 
             (
                 success == U256::one(),
-                U256::from_big_endian(&chunk[0x20..]),
+                usize::try_from(U256::from_big_endian(&chunk[0x20..0x40])).unwrap(),
+                U256::from_big_endian(&chunk[0x40..]),
             )
         })
         .collect()
 }
 
 fn returned(value: u8) -> Observed {
-    (true, U256::from(value))
+    (true, 32, U256::from(value))
 }
 
 fn created(address: H160) -> Observed {
-    (true, U256::from_big_endian(address.as_bytes()))
+    (true, 32, U256::from_big_endian(address.as_bytes()))
 }
 
 /// A successful call that returned nothing: the target has no code or self-destructed.
-const NOTHING: Observed = (true, U256::zero());
-/// A factory whose creation failed.
-const NOT_CREATED: Observed = (true, U256::zero());
+const NOTHING: Observed = (true, 0, U256::zero());
+/// The factory call succeeded, but creation failed and the factory returned a zero word.
+const NOT_CREATED: Observed = (true, 32, U256::zero());
 
 fn vicinity() -> &'static MemoryVicinity {
     static VICINITY: std::sync::LazyLock<MemoryVicinity> =
@@ -603,9 +614,10 @@ fn replay_on_both_backends(
 
 /// The address a factory step of an earlier transaction returned.
 fn created_in(outcome: &Outcome, step: usize) -> H160 {
-    let (success, word) = outcome.observed[step];
+    let (success, return_size, word) = outcome.observed[step];
 
     assert!(success);
+    assert_eq!(return_size, 32);
     assert!(!word.is_zero());
 
     H160::from_slice(&word.to_big_endian()[12..])
@@ -701,7 +713,7 @@ fn nested_calls_resume_with_the_parent_map_after_a_child_revert() {
 
     assert_eq!(
         outcomes[0].observed,
-        [returned(42), (false, U256::from(41)), returned(42)]
+        [returned(42), (false, 32, U256::from(41)), returned(42)]
     );
     assert_eq!(owned_code_reads, 0);
 }
