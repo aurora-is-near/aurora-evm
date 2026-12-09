@@ -1,5 +1,50 @@
 # Integrated stateless-validation RV32 results
 
+## Shared witness bytecode: PR #144, 2026-12-09
+
+Compared the merged branch at `6fda8fcb` with its block-execution refactor. Both guests used
+the then-pinned RISC Zero Rust 1.91.1 toolchain, the same compatibility fixes, the accelerated
+`tiny` configuration, and the same host inputs. The host checks block hash, gas and receipt
+count. These are dev-mode executions, not proof generation or estimates of mainnet frequency.
+
+| Workload | Execution cycles before | After | Execution heap bytes before | After | Validation cycles change |
+|---|---:|---:|---:|---:|---:|
+| Replace-1x16-Cancun | 621497 | 621810 | 18952 | 19124 | 0.01% |
+| Replace-8x32-Cancun | 11189208 | 11182995 | 190220 | 182480 | -0.01% |
+| Replace-16x64-Osaka | 51708567 | 51650940 | 736292 | 664484 | -0.04% |
+| Noop-8x32-Osaka | 10003189 | 9989608 | 193956 | 176868 | -0.03% |
+| Delete-8x32-Osaka | 10935426 | 10921861 | 209508 | 192420 | -0.03% |
+| Create-8x32-Osaka | 7393473 | 7381693 | 213028 | 213816 | -0.03% |
+| EmptyAccounts-16x0-Osaka | 399504 | 400029 | 17476 | 18240 | 0.03% |
+| Recreate-4x1-Osaka | 1154920 | 1216395 | 90536 | 91000 | 0.17% |
+| EEST-Osaka-access-list | 371312 | 372846 | 35048 | 33960 | 0.03% |
+| SharedCode-24KiB-1calls-Osaka | 442108 | 388295 | 114100 | 41120 | -0.93% |
+| SharedCode-24KiB-8calls-Osaka | 2263906 | 556976 | 815340 | 53272 | -22.38% |
+
+Execution columns are the execution stage of the instrumented run; heap is bump allocation
+growth, not peak live memory. Validation cycles use the uninstrumented run and exclude input
+decoding. Run `make block-tiny-run` from this directory; `CASE=SharedCode` selects the two
+new fixtures. Use the same host for both ELFs. Each fixture sends one transaction and verifies
+one child log for every call to the same 24 KiB runtime. The first call can avoid copying code;
+subsequent calls in that transaction can also reuse the jump-destination map.
+
+After upgrading CI to RISC Zero Rust 1.97.0, the same shared-code fixtures on the
+refactored branch produced the following execution-stage measurements. These are
+absolute results for the new toolchain, not a before/after comparison.
+
+| Calls to the same 24 KiB code | Software Keccak cycles | Accelerated Keccak cycles | Execution heap growth (both), bytes |
+|---|---:|---:|---:|
+| 1 | 548821 | 414654 | 41076 |
+| 8 | 823231 | 584890 | 53228 |
+
+The CREATE2 regression has a separate cause: `ApplyCode::into_parts()` reuses a known hash,
+but on a miss its EVM implementation does not use the witness backend's accelerated Keccak.
+In a diagnostic build changing only that call to hash the raw bytes with local Keccak,
+Recreate execution fell from 1,216,395 to 1,153,034 cycles. This is not a suitable general
+replacement: it would rehash even when the journal has already computed the hash.
+
+## Original baseline
+
 Measured on 2026-10-09. These are fresh guest executions, not host timings or estimates.
 Each of nine workloads runs once per hash configuration and instrumentation mode: 36 sessions.
 Cycle counts are deterministic for the pinned ELF/input; they are not a statistical wall-clock study.

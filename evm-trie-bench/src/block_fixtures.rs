@@ -25,6 +25,7 @@ pub enum Workload {
     Create,
     EmptyAccounts,
     Recreate,
+    SharedCode { calls: usize },
 }
 
 pub fn cases() -> Vec<(String, Input)> {
@@ -50,6 +51,12 @@ pub fn cases() -> Vec<(String, Input)> {
     })
     .collect();
     cases.push(("EEST-Osaka-access-list".into(), official_fixture()));
+    for calls in [1, 8] {
+        cases.push((
+            format!("SharedCode-24KiB-{calls}calls-Osaka"),
+            fixture(Workload::SharedCode { calls }, 1, 0, true),
+        ));
+    }
     cases
 }
 
@@ -242,10 +249,31 @@ fn fixture(work: Workload, count: u64, slots: u64, osaka: bool) -> Input {
         }
         let create = matches!(work, Workload::Create);
         let recreate = matches!(work, Workload::Recreate);
-        let code = if recreate {
-            factory()
-        } else {
-            runtime(work, slots)
+        let code = match work {
+            Workload::Recreate => factory(),
+            Workload::SharedCode { calls } => {
+                let target = H160::from_low_u64_be(0x2000);
+                // Jump to LOG0 and stop. Unexecuted padding only increases code analysis/copy cost.
+                let mut child = vec![0x60, 3, 0x56, 0x5b, 0x5f, 0x5f, 0xa0, 0];
+                child.resize(24 * 1024, 0);
+                state.insert(
+                    target,
+                    MemoryAccount {
+                        nonce: U256::one(),
+                        code: child,
+                        ..MemoryAccount::default()
+                    },
+                );
+                let mut driver = Vec::new();
+                for _ in 0..calls {
+                    // CALL(gas(), target, 0, 0, 0, 0, 0); discard its status.
+                    driver.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73]);
+                    driver.extend_from_slice(target.as_bytes());
+                    driver.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+                }
+                driver
+            }
+            _ => runtime(work, slots),
         };
         if !create {
             state.insert(
@@ -375,6 +403,15 @@ fn fixture(work: Workload, count: u64, slots: u64, osaka: bool) -> Input {
         output.result.receipts.iter().all(|r| r.success),
         "benchmark runtime must succeed"
     );
+    if let Workload::SharedCode { calls } = work {
+        let logs = &output.result.receipts[0].logs;
+
+        assert_eq!(logs.len(), calls, "every subcall must have run to LOG0");
+        assert!(
+            logs.iter()
+                .all(|log| log.address == H160::from_low_u64_be(0x2000))
+        );
+    }
     let full: BTreeMap<_, _> = output
         .state
         .accounts()

@@ -13,6 +13,7 @@ use crate::execution_types::witness::ExecutionWitness;
 use aurora_evm::backend::{Apply, ApplyBackend, Backend, Basic, MemoryAccount, MemoryVicinity};
 use primitive_types::{H160, H256, U256};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 const CODE: &[u8] = &[0x60, 0x00, 0x49, 0x60, 0x00, 0x55, 0x00];
 
@@ -128,6 +129,102 @@ fn code_is_returned_when_the_witness_supplied_it() {
 }
 
 #[test]
+fn code_reads_share_one_allocation_per_hash_across_accounts() {
+    let first = addr(1);
+    let second = addr(2);
+    let accounts = [
+        (first, memory_account(0, 1, CODE, &[])),
+        (second, memory_account(0, 1, CODE, &[])),
+    ];
+    let (root, witness) = witness_of(&accounts);
+    let sparse = WitnessBackend::from_witness(vicinity(), witness, root, BTreeMap::new()).unwrap();
+    let full = WitnessBackend::from_full_state(vicinity(), accounts.into(), BTreeMap::new());
+
+    for db in [sparse, full] {
+        let code = db.code_rc(first);
+
+        assert_eq!(code.as_slice(), CODE);
+        assert!(Rc::ptr_eq(&code, &db.code_rc(first)));
+        assert!(Rc::ptr_eq(&code, &db.code_rc(second)));
+        assert_eq!(db.code(second), CODE);
+        assert_eq!(db.missing(), None);
+    }
+}
+
+#[test]
+fn shared_code_reads_distinguish_absence_from_a_missing_preimage() {
+    let absent = addr(1);
+    let missing = addr(2);
+    let db = backend(
+        vec![
+            (absent, RevealedAccount::Absent),
+            (missing, RevealedAccount::Present(account_with_code())),
+        ],
+        vec![],
+    );
+
+    assert!(db.code_rc(absent).is_empty());
+    assert_eq!(db.missing(), None);
+
+    let code = db.code_rc(missing);
+
+    assert!(code.is_empty());
+    assert_eq!(
+        db.try_into_state().unwrap_err(),
+        WitnessDbError::Code {
+            address: missing,
+            code_hash: keccak256(CODE),
+        }
+    );
+}
+
+#[test]
+fn applying_journal_code_preserves_live_handles_and_reuses_identical_code() {
+    use aurora_evm::executor::stack::JournalCode;
+
+    let who = addr(1);
+    let mut db = backend(
+        vec![(who, RevealedAccount::Present(account_with_code()))],
+        vec![CODE.to_vec()],
+    );
+    let old = db.code_rc(who);
+    let new_bytes = [0x5b, 0x00];
+    let new_hash = keccak256(&new_bytes);
+    let mut install = |journal: JournalCode| {
+        let update = Apply::Modify {
+            address: who,
+            basic: Basic::default(),
+            code: journal.into_apply_code(),
+            storage: [],
+            reset_storage: false,
+        };
+        db.apply([update], [], false);
+        db.code_rc(who)
+    };
+    let journal = JournalCode::from(new_bytes.to_vec());
+
+    assert_eq!(journal.hash(), Some(new_hash));
+
+    let installed = install(journal);
+    let unchanged = install(JournalCode::default());
+    let identical = install(JournalCode::from(new_bytes.to_vec()));
+    let cleared = install(JournalCode::from(Vec::new()));
+
+    assert_eq!(old.as_slice(), CODE);
+    assert_eq!(installed.as_slice(), new_bytes);
+    assert!(!Rc::ptr_eq(&old, &installed));
+    assert!(Rc::ptr_eq(&installed, &unchanged));
+    assert!(Rc::ptr_eq(&installed, &identical));
+    assert!(cleared.is_empty());
+    assert_eq!(db.code_hash(who), KECCAK_EMPTY);
+
+    let state = db.try_into_state().unwrap();
+
+    assert_eq!(state.codes[&new_hash], new_bytes);
+    assert_eq!(state.codes[&keccak256(CODE)], CODE);
+}
+
+#[test]
 fn an_account_proven_to_have_no_code_needs_no_bytes() {
     let who = addr(0xc0);
     let db = backend(
@@ -136,6 +233,33 @@ fn an_account_proven_to_have_no_code_needs_no_bytes() {
     );
     assert_eq!(db.code(who), b"");
     assert_eq!(db.missing(), None, "KECCAK_EMPTY is a proof, not a miss");
+}
+
+#[test]
+fn original_storage_advances_only_when_the_transaction_is_applied() {
+    use aurora_evm::Config;
+    use aurora_evm::executor::stack::{MemoryStackState, StackState, StackSubstateMetadata};
+
+    let who = addr(1);
+    let key = slot(1);
+    let initial = slot(2);
+    let written = slot(3);
+    let (root, witness) = witness_of(&[(who, memory_account(0, 1, &[], &[(key, initial)]))]);
+    let mut db = WitnessBackend::from_witness(vicinity(), witness, root, BTreeMap::new()).unwrap();
+    let config = Config::prague();
+    let metadata = || StackSubstateMetadata::new(100_000, &config);
+    let mut first = MemoryStackState::new(metadata(), &db);
+    first.set_storage(who, key, written);
+
+    assert_eq!(first.storage(who, key), written);
+    assert_eq!(first.original_storage(who, key), initial);
+
+    let (changes, logs) = first.deconstruct();
+    db.apply(changes, logs, true);
+    let next = MemoryStackState::new(metadata(), &db);
+
+    assert_eq!(next.original_storage(who, key), written);
+    assert_eq!(db.missing(), None);
 }
 
 /// The reads the executor makes by hash alone — `EXTCODEHASH`, EIP-161 emptiness, the EIP-7610
@@ -401,7 +525,7 @@ fn apply_registers_created_code_under_its_hash() {
 
     // The created contract is readable by the next transaction, with no witness entry for it.
     assert_eq!(db.code(who), CODE);
-    assert_eq!(db.codes()[&keccak256(CODE)], CODE);
+    assert_eq!(db.codes()[&keccak256(CODE)].as_slice(), CODE);
     // The leaf now points at it, so the hash-only reads see the new code too.
     assert_eq!(db.code_hash(who), keccak256(CODE));
     assert!(db.has_code(who));

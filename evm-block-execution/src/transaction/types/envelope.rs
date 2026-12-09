@@ -411,7 +411,7 @@ pub(super) mod tests {
             // The projection is one-way, so what is checked is that it reports the type it came from
             // — there is no conversion back whose fidelity could be asserted instead.
             assert_eq!(
-                envelope.clone().into_tx_env(H160::zero()).tx_type,
+                envelope.into_tx_env(H160::zero()).tx_type,
                 tx_type,
                 "{tx_type:?}"
             );

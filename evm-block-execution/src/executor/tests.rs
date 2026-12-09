@@ -155,9 +155,7 @@ fn present(state: &WitnessState, who: H160) -> Option<&WitnessAccount> {
 }
 
 fn balance_of(state: &WitnessState, who: H160) -> U256 {
-    present(state, who)
-        .map(|account| account.balance)
-        .unwrap_or_default()
+    present(state, who).map_or(U256::zero(), |account| account.balance)
 }
 
 fn run(
@@ -1099,8 +1097,9 @@ fn blob_tx_to(caller: H160, to: H160, hashes: Vec<U256>, nonce: u64) -> TxEnv {
 fn slot_zero(state: &WitnessState, who: H160) -> U256 {
     present(state, who)
         .and_then(|account| account.storage.get(&H256::zero()).copied())
-        .map(|value| U256::from_big_endian(value.as_bytes()))
-        .unwrap_or_default()
+        .map_or(U256::zero(), |value| {
+            U256::from_big_endian(value.as_bytes())
+        })
 }
 
 #[test]

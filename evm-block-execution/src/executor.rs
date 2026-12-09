@@ -405,9 +405,8 @@ impl BlockExecutor {
     ) -> Result<ValidatedTransaction, BlockExecutionError> {
         // 1. Sender snapshot. An absent account is the protocol-empty account (nonce 0, balance 0, no
         //    code) — not an error. (Missing *witness* data is recorded by the backend.)
-        let sender = self.backend.basic(tx.caller);
-        let sender_code = self.backend.code(tx.caller);
-        let sender_is_delegated = is_delegated_sender(&sender_code, self.active_spec);
+        let (sender, sender_code) = self.backend.sender_snapshot(tx.caller);
+        let sender_is_delegated = is_delegated_sender(sender_code, self.active_spec);
 
         // 2. Nonce equality. EIP-2681 also rejects `u64::MAX`: it could never be incremented.
         if tx.nonce != sender.nonce || tx.nonce >= U256::from(u64::MAX) {

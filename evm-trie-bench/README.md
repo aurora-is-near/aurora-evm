@@ -27,7 +27,7 @@ measurements, oracle provenance, memory costs and coverage limits.
 Install `rzup` and these pinned components first. Run the remaining commands from this directory:
 
 ```sh
-rzup install rust 1.91.1
+rzup install rust 1.97.0
 rzup install r0vm 3.0.4
 rzup install cpp 2024.1.5
 cargo test --locked --release --features block-fixtures --lib block_fixtures

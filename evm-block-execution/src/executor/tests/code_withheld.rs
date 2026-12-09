@@ -244,10 +244,12 @@ fn balance_then_value_call(target: H160) -> Vec<u8> {
 
 /// `STATICCALL(target)` with every other operand zero.
 fn static_call(target: H160) -> Vec<u8> {
-    let mut code = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
-    code.extend_from_slice(target.as_bytes());
-    code.extend_from_slice(&[0x60, 0, 0xfa, 0x00]);
-    code
+    [
+        &[0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73],
+        target.as_bytes(),
+        &[0x60, 0, 0xfa, 0x00],
+    ]
+    .concat()
 }
 
 /// From Prague a `CALL`-family target is inspected for an EIP-7702 delegation, which needs its

@@ -17,6 +17,7 @@ use core::cell::{Cell, RefCell};
 use core::fmt;
 use primitive_types::{H160, H256, U256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +43,13 @@ pub struct WitnessAccount {
 }
 
 impl WitnessAccount {
+    const fn basic(&self) -> Basic {
+        Basic {
+            balance: self.balance,
+            nonce: self.nonce,
+        }
+    }
+
     /// An account with no nonce, balance, code or storage.
     #[must_use]
     pub const fn empty() -> Self {
@@ -221,8 +229,10 @@ pub struct WitnessBackend {
     vicinity: MemoryVicinity,
     /// Accounts cached through shared [`Backend`] reads.
     accounts: RefCell<BTreeMap<H160, RevealedAccount>>,
-    /// Code bytes keyed by `keccak256` of themselves — the hash an account's leaf refers to.
-    codes: BTreeMap<H256, Vec<u8>>,
+    /// One immutable allocation per code hash, shared by every frame that executes it.
+    codes: BTreeMap<H256, Rc<Vec<u8>>>,
+    /// Empty reads share a handle without inserting a synthetic entry in the witness.
+    empty_code: Rc<Vec<u8>>,
     /// Ancestor hashes by number; missing in-window entries remain detectable.
     ancestor_hashes: BTreeMap<u64, H256>,
     /// The trie unresolved reads are proven against, when the backend was built from a witness.
@@ -264,7 +274,7 @@ impl WitnessBackend {
         }
         let codes = codes
             .into_iter()
-            .map(|code| (keccak256(&code), code))
+            .map(|code| (keccak256(&code), Rc::new(code)))
             .collect();
         Ok(Self::new_inner(
             vicinity,
@@ -299,7 +309,7 @@ impl WitnessBackend {
         }
         let codes = contract_codes
             .into_iter()
-            .map(|code| (keccak256(&code), code))
+            .map(|code| (keccak256(&code), Rc::new(code)))
             .collect();
         Ok(Self::new_inner(
             vicinity,
@@ -329,7 +339,9 @@ impl WitnessBackend {
                     KECCAK_EMPTY
                 } else {
                     let code_hash = keccak256(&account.code);
-                    codes.insert(code_hash, account.code);
+                    codes
+                        .entry(code_hash)
+                        .or_insert_with(|| Rc::new(account.code));
                     code_hash
                 };
                 let revealed = WitnessAccount {
@@ -353,10 +365,10 @@ impl WitnessBackend {
         )
     }
 
-    const fn new_inner(
+    fn new_inner(
         vicinity: MemoryVicinity,
         accounts: BTreeMap<H160, RevealedAccount>,
-        codes: BTreeMap<H256, Vec<u8>>,
+        codes: BTreeMap<H256, Rc<Vec<u8>>>,
         ancestor_hashes: BTreeMap<u64, H256>,
         trie: Option<RevealedTrie>,
         coverage: Coverage,
@@ -365,6 +377,7 @@ impl WitnessBackend {
             vicinity,
             accounts: RefCell::new(accounts),
             codes,
+            empty_code: Rc::default(),
             ancestor_hashes,
             trie,
             coverage,
@@ -387,7 +400,7 @@ impl WitnessBackend {
 
     /// The code map, which execution extends with the code of every contract it creates.
     #[must_use]
-    pub const fn codes(&self) -> &BTreeMap<H256, Vec<u8>> {
+    pub const fn codes(&self) -> &BTreeMap<H256, Rc<Vec<u8>>> {
         &self.codes
     }
 
@@ -458,6 +471,7 @@ impl WitnessBackend {
     }
 
     /// Moves the post-state and original trie into the result without copying witness nodes.
+    /// Code buffers move into the owned output unless another owner still holds them.
     /// This does not compute or validate the post-state root.
     ///
     /// # Errors
@@ -467,7 +481,11 @@ impl WitnessBackend {
             Some(missing) => Err(missing),
             None => Ok(WitnessState {
                 accounts: self.accounts.into_inner(),
-                codes: self.codes,
+                codes: self
+                    .codes
+                    .into_iter()
+                    .map(|(hash, code)| (hash, Rc::unwrap_or_clone(code)))
+                    .collect(),
                 trie: self.trie,
                 changes: self.changes,
             }),
@@ -479,6 +497,26 @@ impl WitnessBackend {
         if self.missing.get().is_none() {
             self.missing.set(Some(missing));
         }
+    }
+
+    /// Reads the sender's fields and borrows its bytes from a single account lookup.
+    pub(crate) fn sender_snapshot(&self, address: H160) -> (Basic, &[u8]) {
+        self.with_account(address, |account| {
+            let basic = account.map_or_else(Basic::default, WitnessAccount::basic);
+            (basic, self.resolved_code(address, account).as_slice())
+        })
+    }
+
+    /// Resolves a previously looked-up leaf's code. A missing preimage poisons the backend.
+    fn resolved_code(&self, address: H160, account: Option<&WitnessAccount>) -> &Rc<Vec<u8>> {
+        let Some(account) = account.filter(|account| account.has_code()) else {
+            return &self.empty_code;
+        };
+        let code_hash = account.code_hash;
+        self.codes.get(&code_hash).unwrap_or_else(|| {
+            self.record_missing(WitnessDbError::Code { address, code_hash });
+            &self.empty_code
+        })
     }
 
     /// Reveals `address` from the trie if it has not been resolved yet.
@@ -605,31 +643,20 @@ impl Backend for WitnessBackend {
 
     fn basic(&self, address: H160) -> Basic {
         self.with_account(address, |account| {
-            account.map_or_else(Basic::default, |account| Basic {
-                balance: account.balance,
-                nonce: account.nonce,
-            })
+            account.map_or_else(Basic::default, WitnessAccount::basic)
         })
     }
 
     fn code(&self, address: H160) -> Vec<u8> {
-        // Proven to have no code by its leaf, so the empty answer needs no bytes.
-        let code_hash = self.with_account(address, |account| {
-            account
-                .filter(|account| account.has_code())
-                .map(|account| account.code_hash)
-        });
-        let Some(code_hash) = code_hash else {
-            return Vec::new();
-        };
-        self.codes.get(&code_hash).map_or_else(
-            || {
-                // The set-mismatch case this module exists for: touched account, code never loaded.
-                self.record_missing(WitnessDbError::Code { address, code_hash });
-                Vec::new()
-            },
-            Clone::clone,
-        )
+        self.with_account(address, |account| {
+            self.resolved_code(address, account).as_ref().clone()
+        })
+    }
+
+    fn code_rc(&self, address: H160) -> Rc<Vec<u8>> {
+        self.with_account(address, |account| {
+            Rc::clone(self.resolved_code(address, account))
+        })
     }
 
     fn code_hash(&self, address: H160) -> H256 {
@@ -700,6 +727,7 @@ impl Backend for WitnessBackend {
         })
     }
 
+    // The EVM journals writes and applies them here only after the transaction finishes.
     fn original_storage(&self, address: H160, index: H256) -> H256 {
         self.storage(address, index)
     }
@@ -771,11 +799,10 @@ impl ApplyBackend for WitnessBackend {
                     if let Some(code) = code {
                         // Register the bytes under their own hash and point the leaf at it, so a
                         // contract created in this block is readable by the very next transaction.
-                        let code = code.into_bytes();
-                        let code_hash = keccak256(&code);
+                        let (code, code_hash) = code.into_parts();
                         changed |= account.code_hash != code_hash;
                         account.code_hash = code_hash;
-                        self.codes.entry(code_hash).or_insert(code);
+                        self.codes.entry(code_hash).or_insert_with(|| Rc::new(code));
                     }
                     if reset_storage {
                         account.storage = BTreeMap::new();

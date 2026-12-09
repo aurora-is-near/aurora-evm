@@ -47,7 +47,10 @@ the pieces needed to execute a *whole block* and validate it against its header.
 - **Concrete types, not generics/traits.** A single Ethereum-mainline path, no executor factories
   or hooks. This is the deliberate simplification of the layered design.
 - **`primitive-types` (`H160`/`H256`/`U256`) and `rlp`** for values and codecs.
-- **Deterministic `BTreeMap` state** that is mutated in place and moved without cloning.
+- **Deterministic `BTreeMap` state.** Accounts and trie nodes move into the output.
+  During execution, the witness backend shares one immutable bytecode buffer per hash;
+  the EVM reuses its jump-destination analysis within a root execution. The output owns
+  its code bytes: exporting the code map moves each buffer unless another owner still holds it.
 - **Integer-only, checked/saturating math** (no floating point) for fully deterministic
   execution — the invariant a zkEVM depends on.
 - **No `unsafe`** (`#![forbid(unsafe_code)]`) and strict Clippy (`pedantic` + `nursery`).
