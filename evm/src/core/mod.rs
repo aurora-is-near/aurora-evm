@@ -9,6 +9,7 @@ pub mod prelude {
     pub use std::{borrow::Cow, rc::Rc, vec::Vec};
 }
 
+mod code_analysis;
 mod error;
 mod eval;
 mod external;
@@ -26,6 +27,8 @@ pub use stack::Stack;
 pub use valids::Valids;
 
 use crate::utils::U256_ZERO;
+use code_analysis::AnalyzedCode;
+pub(crate) use code_analysis::JumpDestCache;
 use core::ops::Range;
 use eval::{Control, eval};
 use prelude::*;
@@ -43,7 +46,7 @@ pub struct Machine {
     /// Return value.
     return_range: Range<U256>,
     /// Code validity maps.
-    valids: Valids,
+    valids: Rc<Valids>,
     /// Memory.
     memory: Memory,
     /// Stack.
@@ -62,7 +65,8 @@ pub trait InterpreterHandler {
         address: &H160,
     ) -> Result<(), ExitError>;
 
-    // Only invoked for tracing
+    /// Reports each fetched opcode's core result, including a failure from
+    /// `before_bytecode`. A trap hands the opcode to the host for execution.
     #[cfg(feature = "tracing")]
     fn after_bytecode(&mut self, result: &Result<(), Capture<ExitReason, Trap>>, machine: &Machine);
 }
@@ -100,8 +104,27 @@ impl Machine {
         stack_limit: usize,
         memory_limit: usize,
     ) -> Self {
-        let valids = Valids::new(&code[..]);
+        Self::from_analyzed(AnalyzedCode::new(code), data, stack_limit, memory_limit)
+    }
 
+    /// Analyse this frame's code eagerly, reusing its map if the same allocation is cached.
+    pub(crate) fn with_cached_code(
+        code: Rc<Vec<u8>>,
+        data: Rc<Vec<u8>>,
+        stack_limit: usize,
+        memory_limit: usize,
+        cache: &mut JumpDestCache,
+    ) -> Self {
+        Self::from_analyzed(cache.analyze(code), data, stack_limit, memory_limit)
+    }
+
+    fn from_analyzed(
+        analyzed: AnalyzedCode,
+        data: Rc<Vec<u8>>,
+        stack_limit: usize,
+        memory_limit: usize,
+    ) -> Self {
+        let (code, valids) = analyzed.into_parts();
         Self {
             data,
             code,

@@ -4,6 +4,15 @@ use crate::core::utils::{U64_MAX, U256_ONE, U256_VALUE_32, U256_ZERO};
 use crate::gasometer::consts;
 use primitive_types::{H256, U256};
 
+/// Code-deposit gas, without charging or changing the gasometer on failure.
+#[inline]
+pub fn code_deposit_cost(len: usize) -> Result<u64, ExitError> {
+    u64::try_from(len)
+        .ok()
+        .and_then(|len| len.checked_mul(u64::from(consts::G_CODEDEPOSIT)))
+        .ok_or(ExitError::OutOfGas)
+}
+
 pub fn call_extra_check(gas: U256, after_gas: u64, config: &Config) -> Result<(), ExitError> {
     if config.err_on_call_with_more_gas && U256::from(after_gas) < gas {
         Err(ExitError::OutOfGas)
@@ -223,33 +232,29 @@ pub fn sstore_cost(
     is_cold: bool,
     config: &Config,
 ) -> Result<u64, ExitError> {
-    let gas_cost = if config.estimate {
-        config.gas_sstore_set
-    } else {
-        if config.sstore_gas_metering {
-            if config.sstore_revert_under_stipend && gas <= config.call_stipend {
-                return Err(ExitError::OutOfGas);
-            }
+    let gas_cost = if config.sstore_gas_metering {
+        if config.sstore_revert_under_stipend && gas <= config.call_stipend {
+            return Err(ExitError::OutOfGas);
+        }
 
-            if new == current {
-                config.gas_sload
-            } else {
-                if original == current {
-                    if original.is_zero() {
-                        config.gas_sstore_set
-                    } else {
-                        config.gas_sstore_reset
-                    }
-                } else {
-                    config.gas_sload
-                }
-            }
+        if new == current {
+            config.gas_sload
         } else {
-            if current.is_zero() && !new.is_zero() {
-                config.gas_sstore_set
+            if original == current {
+                if original.is_zero() {
+                    config.gas_sstore_set
+                } else {
+                    config.gas_sstore_reset
+                }
             } else {
-                config.gas_sstore_reset
+                config.gas_sload
             }
+        }
+    } else {
+        if current.is_zero() && !new.is_zero() {
+            config.gas_sstore_set
+        } else {
+            config.gas_sstore_reset
         }
     };
     Ok(
@@ -283,24 +288,43 @@ pub fn suicide_cost(value: U256, is_cold: bool, target_exists: bool, config: &Co
     gas
 }
 
-#[allow(clippy::fn_params_excessive_bools)]
+/// Before EIP-161 every CALL to a missing target pays for a new account. Since
+/// EIP-161 only a nonzero transfer can incur the charge (Yellow Paper, Appendix H).
+pub const fn call_checks_account(value: U256, config: &Config) -> bool {
+    config.empty_considered_exists || !value.is_zero()
+}
+
 pub fn call_cost(
     value: U256,
     is_cold: bool,
     delegated_designator_is_cold: Option<bool>,
-    is_call_or_callcode: bool,
-    is_call_or_staticcall: bool,
-    new_account: bool,
+    new_account_charged: bool,
     config: &Config,
-) -> u64 {
-    let transfers_value = value != U256::default();
-    address_access_cost(
+) -> Result<u64, ExitError> {
+    let transfer_cost = if value.is_zero() {
+        0
+    } else {
+        consts::G_CALLVALUE
+    };
+    let creation_cost = if new_account_charged {
+        consts::G_NEWACCOUNT
+    } else {
+        0
+    };
+    let cost = address_access_cost(
         is_cold,
         delegated_designator_is_cold,
         config.gas_call,
         config,
-    ) + xfer_cost(is_call_or_callcode, transfers_value)
-        + new_cost(is_call_or_staticcall, new_account, transfers_value, config)
+    ) + u64::from(transfer_cost)
+        + u64::from(creation_cost);
+
+    // Unused stipend returns to the caller; a value call must fund it from its own charge.
+    if transfer_cost != 0 && config.call_stipend > cost {
+        return Err(ExitError::OutOfGas);
+    }
+
+    Ok(cost)
 }
 
 pub const fn non_delegated_access_cost(is_cold: bool, regular_value: u64, config: &Config) -> u64 {
@@ -335,37 +359,5 @@ pub const fn address_access_cost(
         gas
     } else {
         regular_value
-    }
-}
-
-fn xfer_cost(is_call_or_callcode: bool, transfers_value: bool) -> u64 {
-    if is_call_or_callcode && transfers_value {
-        u64::from(consts::G_CALLVALUE)
-    } else {
-        0
-    }
-}
-
-fn new_cost(
-    is_call_or_staticcall: bool,
-    new_account: bool,
-    transfers_value: bool,
-    config: &Config,
-) -> u64 {
-    let eip161 = !config.empty_considered_exists;
-    if is_call_or_staticcall {
-        if eip161 {
-            if transfers_value && new_account {
-                u64::from(consts::G_NEWACCOUNT)
-            } else {
-                0
-            }
-        } else if new_account {
-            u64::from(consts::G_NEWACCOUNT)
-        } else {
-            0
-        }
-    } else {
-        0
     }
 }

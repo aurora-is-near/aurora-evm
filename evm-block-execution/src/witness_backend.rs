@@ -700,8 +700,8 @@ impl Backend for WitnessBackend {
         })
     }
 
-    fn original_storage(&self, address: H160, index: H256) -> Option<H256> {
-        Some(self.storage(address, index))
+    fn original_storage(&self, address: H160, index: H256) -> H256 {
+        self.storage(address, index)
     }
 
     fn blob_gas_price(&self) -> Option<u128> {
@@ -771,6 +771,7 @@ impl ApplyBackend for WitnessBackend {
                     if let Some(code) = code {
                         // Register the bytes under their own hash and point the leaf at it, so a
                         // contract created in this block is readable by the very next transaction.
+                        let code = code.into_bytes();
                         let code_hash = keccak256(&code);
                         changed |= account.code_hash != code_hash;
                         account.code_hash = code_hash;

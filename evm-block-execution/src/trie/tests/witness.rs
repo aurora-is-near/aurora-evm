@@ -332,7 +332,7 @@ fn empty_wipes_and_code_only_writes_are_tracked() {
             balance: U256::one(),
             nonce: U256::zero(),
         },
-        code: Some(Vec::new()),
+        code: Some(Vec::new().into()),
         storage: Vec::new(),
         reset_storage: false,
     };
@@ -495,7 +495,7 @@ fn reused_storage_overlay_and_rlp_scratch_handle_integer_boundaries() {
                 balance: value,
                 nonce: U256::one(),
             },
-            code: Some(vec![0x60, 0x00]),
+            code: Some(vec![0x60, 0x00].into()),
             storage: vec![(H256::zero(), H256(value.to_big_endian()))],
             reset_storage: true,
         };
@@ -536,7 +536,7 @@ fn differential_multitransaction_updates_match_memory_backend() {
                         balance: U256::from(random % 100),
                         nonce: U256::from(random % 4),
                     },
-                    code: (step % 5 == 0).then(|| vec![0x60, 0x01, 0x00]),
+                    code: (step % 5 == 0).then(|| vec![0x60, 0x01, 0x00].into()),
                     storage: vec![(
                         key,
                         if step % 3 == 0 {

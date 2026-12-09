@@ -1,17 +1,172 @@
-use crate::backend::{Apply, Backend, Basic, Log, code_hash_of};
+use crate::backend::{Apply, ApplyCode, Backend, Basic, KECCAK_EMPTY, Log, code_hash_of};
 use crate::core::utils::{U64_MAX, U256_ONE, U256_ZERO};
 use crate::executor::stack::executor::{
     Accessed, Authorization, StackState, StackSubstateMetadata,
 };
 use crate::prelude::*;
 use crate::{ExitError, Transfer};
+use core::cell::OnceCell;
 use core::mem;
 use primitive_types::{H160, H256, U256};
+
+/// What the journal has recorded about an account's code.
+///
+/// A value is written only by `set_code`, or by assigning [`MemoryStackAccount::code`],
+/// and describes the journal alone: this type never reads the backend and never caches
+/// code read from it. The three variants are distinct states:
+///
+/// - [`NotSet`](Self::NotSet): the code was not set, so the backend code stays in effect;
+/// - [`Empty`](Self::Empty): the code was set to empty bytes, so the account has no code
+///   even if the backend still holds a contract;
+/// - [`Bytecode`](Self::Bytecode): the code was set to these non-empty bytes.
+///
+/// The accessors [`as_bytes`](Self::as_bytes), [`hash`](Self::hash) and
+/// [`into_bytes`](Self::into_bytes) return `None` for `NotSet` and `Some` for the other
+/// two. On `None`, [`MemoryStackState`] asks the backend when the code is read and leaves
+/// the backend code as is when the journal is applied.
+///
+/// A child frame starts with the value visible in its parent. Committing the child keeps
+/// the value it set; reverting or discarding the child restores the parent's value.
+/// Frames holding the same `Bytecode` share one buffer and one lazily computed hash, so a
+/// hash first requested in a child that later reverts stays cached for the parent.
+#[derive(Clone, Debug, Default)]
+pub enum JournalCode {
+    /// The code has not been set in the frames. The accessors return
+    /// `None`: reads use the backend code, and applying the journal leaves that code as is.
+    #[default]
+    NotSet,
+    /// The code was set to empty bytes. The accessors return empty code ([`KECCAK_EMPTY`]
+    /// as its hash): the account has no code even if the backend holds a contract, and
+    /// applying the journal clears the backend code.
+    Empty,
+    /// The code was set to these bytes, which are never empty. The accessors return them,
+    /// and applying the journal writes them. Frames holding this version share the bytes
+    /// and their lazily computed hash.
+    Bytecode(Rc<CodeWithLazyHash>),
+}
+
+/// Immutable non-empty bytecode and its lazily computed Keccak-256 hash.
+///
+/// Frames sharing this version reuse the same bytes and cached hash.
+#[derive(Debug)]
+pub struct CodeWithLazyHash {
+    code: Vec<u8>,
+    hash: OnceCell<H256>,
+}
+
+impl CodeWithLazyHash {
+    /// Borrows the bytecode without copying or hashing it.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.code.as_slice()
+    }
+
+    /// Returns the cached hash, computing it on first use.
+    #[must_use]
+    pub fn hash(&self) -> H256 {
+        *self.hash.get_or_init(|| code_hash_of(&self.code))
+    }
+}
+
+/// Records `code` as set, exactly as `set_code` does.
+///
+/// An empty vector records an explicit clear ([`JournalCode::Empty`]): the journal
+/// neither retains its buffer nor allocates a hash cell. A non-empty vector becomes
+/// a new [`JournalCode::Bytecode`] version without copying or hashing its bytes.
+/// The result is never [`JournalCode::NotSet`]: use
+/// `JournalCode::default()` to keep the backend code.
+impl From<Vec<u8>> for JournalCode {
+    fn from(code: Vec<u8>) -> Self {
+        if code.is_empty() {
+            return Self::Empty;
+        }
+
+        Self::Bytecode(Rc::new(CodeWithLazyHash {
+            code,
+            hash: OnceCell::new(),
+        }))
+    }
+}
+
+impl JournalCode {
+    /// Borrows the recorded code without copying, hashing or reading the backend.
+    ///
+    /// Returns `None` for [`NotSet`](Self::NotSet), `Some(&[])` for [`Empty`](Self::Empty)
+    /// and the bytes for [`Bytecode`](Self::Bytecode).
+    #[must_use]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::NotSet => None,
+            Self::Empty => Some(&[]),
+            Self::Bytecode(code) => Some(code.as_bytes()),
+        }
+    }
+
+    /// Returns the Keccak-256 hash of the recorded code without reading the backend.
+    ///
+    /// Returns `None` for [`NotSet`](Self::NotSet) and [`KECCAK_EMPTY`] for
+    /// [`Empty`](Self::Empty), both without hashing. For [`Bytecode`](Self::Bytecode) the
+    /// hash is computed on the first call and then shared by every frame holding this
+    /// version.
+    #[must_use]
+    pub fn hash(&self) -> Option<H256> {
+        match self {
+            Self::NotSet => None,
+            Self::Empty => Some(KECCAK_EMPTY),
+            Self::Bytecode(code) => Some(code.hash()),
+        }
+    }
+
+    /// Whether the recorded code is non-empty; `None` when the code is not set.
+    #[must_use]
+    pub const fn has_code(&self) -> Option<bool> {
+        match self {
+            Self::NotSet => None,
+            Self::Empty => Some(false),
+            Self::Bytecode(_) => Some(true),
+        }
+    }
+
+    /// Takes the recorded bytes without hashing them.
+    ///
+    /// Returns `None` for [`NotSet`](Self::NotSet), which leaves the backend code as is,
+    /// `Some` of an empty vector for [`Empty`](Self::Empty), which clears it, and the
+    /// bytes for [`Bytecode`](Self::Bytecode). The buffer is moved out when this is the
+    /// last handle to the version and copied when another handle still shares it.
+    #[must_use]
+    pub fn into_bytes(self) -> Option<Vec<u8>> {
+        self.into_apply_code().map(ApplyCode::into_bytes)
+    }
+
+    /// Exports this override for [`Apply::Modify`] without computing a hash.
+    /// An unset override yields `None`; an explicit clear yields empty code.
+    /// Non-empty code carries its cached hash, if any, and is copied only if still shared.
+    #[must_use]
+    pub fn into_apply_code(self) -> Option<ApplyCode> {
+        match self {
+            Self::NotSet => None,
+            Self::Empty => Some(Vec::new().into()),
+            Self::Bytecode(code) => {
+                let cached_hash = code.hash.get().copied();
+                let bytes = Rc::try_unwrap(code)
+                    .map_or_else(|shared| shared.code.clone(), |owned| owned.code);
+                Some(ApplyCode::from_parts(bytes, cached_hash))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct MemoryStackAccount {
     pub basic: Basic,
-    pub code: Option<Vec<u8>>,
+    /// What was recorded for this account's code, as seen by the frame owning this entry.
+    ///
+    /// It is the journal's own record, not a cache: with [`JournalCode::NotSet`] the
+    /// backend code is in effect and has been neither read nor copied here. Assigning a
+    /// value has the effect of `set_code`: `bytes.into()` installs the bytes or, when
+    /// they are empty, clears the code; [`JournalCode::NotSet`] drops the record so that
+    /// the backend code is in effect again.
+    pub code: JournalCode,
     pub reset: bool,
 }
 
@@ -43,9 +198,8 @@ impl<'config> MemoryStackSubstate<'config> {
     }
 
     #[must_use]
-    #[allow(clippy::missing_const_for_fn)]
-    pub fn logs(&self) -> &[Log] {
-        &self.logs
+    pub const fn logs(&self) -> &[Log] {
+        self.logs.as_slice()
     }
 
     pub const fn logs_mut(&mut self) -> &mut Vec<Log> {
@@ -64,66 +218,51 @@ impl<'config> MemoryStackSubstate<'config> {
     /// Deconstruct the memory stack substate, return state to be applied. Panic if the
     /// substate is not in the top-level substate.
     ///
-    /// # Panics
-    /// Panic if parent presents
+    /// ## Panics
+    /// It panics if parent presents
     #[must_use]
     pub fn deconstruct<B: Backend>(
-        mut self,
+        self,
         backend: &B,
     ) -> (
-        impl IntoIterator<Item=Apply<impl IntoIterator<Item=(H256, H256)> + use < B >>> + use < B >,
-        impl IntoIterator<Item=Log> + use < B >,
+        impl IntoIterator<Item = Apply<impl IntoIterator<Item = (H256, H256)> + use<B>>> + use<B>,
+        impl IntoIterator<Item = Log> + use<B>,
     ) {
         assert!(self.parent.is_none());
 
-        let mut applies = Vec::<Apply<BTreeMap<H256, H256>>>::new();
+        let mut applies = Vec::with_capacity(self.accounts.len().max(self.deletes.len()));
+        let mut accounts = self.accounts.into_iter().peekable();
+        let mut slots = self.storages.into_iter().peekable();
 
-        let mut addresses = BTreeSet::new();
-
-        for address in self.accounts.keys() {
-            addresses.insert(*address);
-        }
-
-        for (address, _) in self.storages.keys() {
-            addresses.insert(*address);
-        }
-
-        for address in addresses {
+        // Both maps are ordered by address. Consume each account and slot exactly once,
+        // including storage-only addresses which have no account entry in the journal.
+        while let Some(address) = accounts
+            .peek()
+            .map(|(a, _)| *a)
+            .into_iter()
+            .chain(slots.peek().map(|((a, _), _)| *a))
+            .min()
+        {
+            let account = accounts.next_if(|(a, _)| *a == address);
+            let storage = core::iter::from_fn(|| slots.next_if(|((a, _), _)| *a == address))
+                .map(|((_, key), value)| (key, value));
             if self.deletes.contains(&address) {
+                storage.for_each(drop);
                 continue;
             }
 
-            let mut storage = BTreeMap::new();
-            for ((oa, ok), ov) in &self.storages {
-                if *oa == address {
-                    storage.insert(*ok, *ov);
-                }
-            }
-
-            let apply = {
-                let account = if self.is_created(address) {
-                    let account = self
-                        .accounts
-                        .get_mut(&address)
-                        .expect("New account was just inserted");
-                    // Reset storage for CREATE call as initially it's always should be empty.
-                    // NOTE: related to `ethereum-tests`: `stSStoreTest/InitCollisionParis.json`
-                    account.reset = true;
-                    account
-                } else {
-                    self.account_mut(address, backend)
-                };
-
-                Apply::Modify {
-                    address,
-                    basic: account.basic.clone(),
-                    code: account.code.clone(),
-                    storage,
-                    reset_storage: account.reset,
-                }
-            };
-
-            applies.push(apply);
+            let account = account.map_or_else(
+                || Self::load_account_for_frame(None, address, backend),
+                |(_, account)| account,
+            );
+            applies.push(Apply::Modify {
+                address,
+                basic: account.basic,
+                code: account.code.into_apply_code(),
+                storage: storage.collect::<Vec<_>>(),
+                // CREATE starts with empty storage (InitCollisionParis).
+                reset_storage: account.reset || self.creates.contains(&address),
+            });
         }
 
         for address in self.deletes {
@@ -149,15 +288,7 @@ impl<'config> MemoryStackSubstate<'config> {
         self.parent = Some(Box::new(entering));
     }
 
-    /// Exit commit represent successful execution of the `substate`.
-    ///
-    /// It includes:
-    /// - swallow commit
-    ///   - gas recording
-    ///   - warmed accesses merging
-    /// - logs merging
-    /// - for account existed from substate with reset flag, remove storages by keys
-    /// - merge substate data: accounts, storages, tstorages, deletes, creates
+    /// Commits the current frame's gas, accesses, logs and state changes to its parent.
     ///
     /// # Errors
     /// Return `ExitError` that is thrown by gasometer gas calculation errors.
@@ -171,28 +302,46 @@ impl<'config> MemoryStackSubstate<'config> {
         self.metadata.swallow_commit(exited.metadata)?;
         self.logs.append(&mut exited.logs);
 
-        let mut resets = BTreeSet::new();
-        for (address, account) in &exited.accounts {
-            if account.reset {
-                resets.insert(*address);
+        self.commit_accounts(exited.accounts);
+        super::merge::overlay(&mut self.storages, exited.storages);
+        super::merge::overlay(&mut self.tstorages, exited.tstorages);
+        super::merge::union(&mut self.deletes, exited.deletes);
+        super::merge::union(&mut self.creates, exited.creates);
+        Ok(())
+    }
+
+    /// Merges a successful child's account entries into this parent frame.
+    ///
+    /// Only a reset issued by the child clears the parent's pending slot writes. Otherwise
+    /// the child's account data replaces the parent's but preserves any earlier reset.
+    /// The caller merges the child's slot writes afterwards, so writes after a reset survive.
+    fn commit_accounts(&mut self, child_accounts: BTreeMap<H160, MemoryStackAccount>) {
+        // Clear only the accounts reset by the child, before merging its new slot writes.
+        for (address, child) in &child_accounts {
+            if child.reset {
+                self.remove_account_slots(*address);
             }
-        }
-        let mut reset_keys = BTreeSet::new();
-        for (address, key) in self.storages.keys() {
-            if resets.contains(address) {
-                reset_keys.insert((*address, *key));
-            }
-        }
-        for (address, key) in reset_keys {
-            self.storages.remove(&(address, key));
         }
 
-        self.accounts.append(&mut exited.accounts);
-        self.storages.append(&mut exited.storages);
-        self.tstorages.append(&mut exited.tstorages);
-        self.deletes.append(&mut exited.deletes);
-        self.creates.append(&mut exited.creates);
-        Ok(())
+        // With no parent account entries to reconcile, move the whole child map.
+        if self.accounts.is_empty() {
+            self.accounts = child_accounts;
+            return;
+        }
+
+        for (address, mut child) in child_accounts {
+            match self.accounts.entry(address) {
+                Entry::Occupied(mut parent) => {
+                    // The child's account data wins, but a touch must not undo a parent's reset.
+                    child.reset |= parent.get().reset;
+                    parent.insert(child);
+                }
+                Entry::Vacant(entry) => {
+                    // No parent entry for this address: keep the child's reset flag as-is.
+                    entry.insert(child);
+                }
+            }
+        }
     }
 
     /// Exit revert. Represents revert execution of the `substate`.
@@ -212,7 +361,7 @@ impl<'config> MemoryStackSubstate<'config> {
     /// Exit discard. Represents discard execution of the `substate`.
     ///
     /// # Errors
-    /// Return `ExitError`. At the momoet it's not throwing any real error.
+    /// Return `ExitError`. At the moment it's not throwing any real error.
     ///
     /// # Panics
     /// Cannot discard on root substate
@@ -238,14 +387,18 @@ impl<'config> MemoryStackSubstate<'config> {
     /// If it's `None` just take a look.
     #[must_use]
     pub fn known_basic(&self, address: H160) -> Option<Basic> {
-        self.known_account(address).map(|acc| acc.basic.clone())
+        self.known_account(address).map(|acc| acc.basic)
     }
 
-    /// Get known code from the current accounts state.
-    /// If it's `None` just take a look.
+    /// Returns an owned copy of journaled code, or `None` if the backend supplies it.
     #[must_use]
     pub fn known_code(&self, address: H160) -> Option<Vec<u8>> {
-        self.known_account(address).and_then(|acc| acc.code.clone())
+        self.journaled_code(address).as_bytes().map(<[u8]>::to_vec)
+    }
+
+    fn journaled_code(&self, address: H160) -> &JournalCode {
+        self.known_account(address)
+            .map_or(&JournalCode::NotSet, |account| &account.code)
     }
 
     /// Get a known storage value from the current substate or its parents.
@@ -268,6 +421,7 @@ impl<'config> MemoryStackSubstate<'config> {
         None
     }
 
+    /// A journaled reset makes every slot originally zero; otherwise consult the backend.
     #[must_use]
     pub fn known_original_storage(&self, address: H160) -> Option<H256> {
         if let Some(account) = self.accounts.get(&address)
@@ -303,31 +457,38 @@ impl<'config> MemoryStackSubstate<'config> {
     pub fn deleted(&self, address: H160) -> bool {
         self.deletes.contains(&address)
             || self
-            .parent
-            .as_ref()
-            .is_some_and(|parent| parent.deleted(address))
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.deleted(address))
     }
 
-    #[allow(clippy::map_entry)]
     fn account_mut<B: Backend>(&mut self, address: H160, backend: &B) -> &mut MemoryStackAccount {
-        if !self.accounts.contains_key(&address) {
-            let account = self.known_account(address).cloned().map_or_else(
-                || MemoryStackAccount {
-                    basic: backend.basic(address),
-                    code: None::<Vec<_>>,
-                    reset: false,
-                },
-                |mut v| {
-                    v.reset = false;
-                    v
-                },
-            );
-            self.accounts.insert(address, account);
+        self.accounts.entry(address).or_insert_with(|| {
+            Self::load_account_for_frame(self.parent.as_deref(), address, backend)
+        })
+    }
+
+    /// Inherits the nearest journal entry or loads only the backend's basic fields.
+    #[inline]
+    fn load_account_for_frame<B: Backend>(
+        parent: Option<&Self>,
+        address: H160,
+        backend: &B,
+    ) -> MemoryStackAccount {
+        if let Some(account) = parent.and_then(|frame| frame.known_account(address)) {
+            return MemoryStackAccount {
+                basic: account.basic,
+                code: account.code.clone(),
+                // The parent still owns any storage reset it recorded.
+                reset: false,
+            };
         }
 
-        self.accounts
-            .get_mut(&address)
-            .expect("New account was just inserted")
+        MemoryStackAccount {
+            basic: backend.basic(address),
+            code: JournalCode::NotSet,
+            reset: false,
+        }
     }
 
     /// # Errors
@@ -348,18 +509,13 @@ impl<'config> MemoryStackSubstate<'config> {
     }
 
     pub fn reset_storage<B: Backend>(&mut self, address: H160, backend: &B) {
-        let mut removing = Vec::new();
-
-        for (oa, ok) in self.storages.keys() {
-            if *oa == address {
-                removing.push(*ok);
-            }
-        }
-
-        for ok in removing {
-            self.storages.remove(&(address, ok));
-        }
+        self.remove_account_slots(address);
         self.account_mut(address, backend).reset = true;
+    }
+
+    fn remove_account_slots(&mut self, address: H160) {
+        let range = (address, H256::zero())..=(address, H256::repeat_byte(0xff));
+        self.storages.extract_if(range, |_, _| true).for_each(drop);
     }
 
     pub fn log(&mut self, address: H160, topics: Vec<H256>, data: Vec<u8>) {
@@ -383,13 +539,17 @@ impl<'config> MemoryStackSubstate<'config> {
     pub fn is_created(&self, address: H160) -> bool {
         self.creates.contains(&address)
             || self
-            .parent
-            .as_ref()
-            .is_some_and(|parent| parent.is_created(address))
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.is_created(address))
     }
 
+    /// Records `code` for the account in the current frame, replacing any earlier record.
+    ///
+    /// Empty bytes record [`JournalCode::Empty`] without allocating; non-empty bytes
+    /// record a new [`JournalCode::Bytecode`] version whose hash is not computed yet.
     pub fn set_code<B: Backend>(&mut self, address: H160, code: Vec<u8>, backend: &B) {
-        self.account_mut(address, backend).code = Some(code);
+        self.account_mut(address, backend).code = code.into();
     }
 
     /// # Errors
@@ -536,24 +696,43 @@ impl<B: Backend> Backend for MemoryStackState<'_, '_, B> {
             .unwrap_or_else(|| self.backend.basic(address))
     }
 
+    /// Returns the account's bytecode as seen by the current frame.
+    ///
+    /// [`MemoryStackSubstate::known_code`] checks the nearest journal entry, starting
+    /// in this frame and walking up to its parents. An explicit empty override returns
+    /// an empty vector; a non-empty override returns an owned copy of its bytes.
+    /// Neither case reads the backend.
+    ///
+    /// This is the stack state's only direct call to the underlying [`Backend::code`]:
+    /// it is made when there is no entry or its code is [`JournalCode::NotSet`].
+    /// The returned bytes are not cached in the journal. Hash and presence queries
+    /// use separate backend methods, which may themselves load code.
     fn code(&self, address: H160) -> Vec<u8> {
         self.substate
             .known_code(address)
             .unwrap_or_else(|| self.backend.code(address))
     }
 
+    /// Code set in this transaction is copied out of the journal; any other code is the
+    /// backend's shared pointer.
+    fn code_rc(&self, address: H160) -> Rc<Vec<u8>> {
+        self.substate
+            .known_code(address)
+            .map_or_else(|| self.backend.code_rc(address), Rc::new)
+    }
+
     fn code_hash(&self, address: H160) -> H256 {
         self.substate
-            .known_account(address)
-            .and_then(|account| account.code.as_deref())
-            .map_or_else(|| self.backend.code_hash(address), code_hash_of)
+            .journaled_code(address)
+            .hash()
+            .unwrap_or_else(|| self.backend.code_hash(address))
     }
 
     fn has_code(&self, address: H160) -> bool {
         self.substate
-            .known_account(address)
-            .and_then(|account| account.code.as_deref())
-            .map_or_else(|| self.backend.has_code(address), |code| !code.is_empty())
+            .journaled_code(address)
+            .has_code()
+            .unwrap_or_else(|| self.backend.has_code(address))
     }
 
     fn storage(&self, address: H160, key: H256) -> H256 {
@@ -566,12 +745,10 @@ impl<B: Backend> Backend for MemoryStackState<'_, '_, B> {
         self.backend.is_empty_storage(address)
     }
 
-    fn original_storage(&self, address: H160, key: H256) -> Option<H256> {
-        if let Some(value) = self.substate.known_original_storage(address) {
-            return Some(value);
-        }
-
-        self.backend.original_storage(address, key)
+    fn original_storage(&self, address: H160, key: H256) -> H256 {
+        self.substate
+            .known_original_storage(address)
+            .unwrap_or_else(|| self.backend.original_storage(address, key))
     }
     fn blob_gas_price(&self) -> Option<u128> {
         self.backend.blob_gas_price()
@@ -618,10 +795,10 @@ impl<'config, B: Backend> StackState<'config> for MemoryStackState<'_, 'config, 
                 return false;
             }
 
-            if let Some(code) = &account.code {
-                return code.is_empty();
-            }
-            return !self.backend.has_code(address);
+            return !account
+                .code
+                .has_code()
+                .unwrap_or_else(|| self.backend.has_code(address));
         }
 
         let basic = self.backend.basic(address);
@@ -710,7 +887,7 @@ impl<'config, B: Backend> StackState<'config> for MemoryStackState<'_, 'config, 
         } else {
             // If not found in the cache
             // Get code for delegated address
-            let authority_code = self.code(authority);
+            let authority_code = self.code_rc(authority);
             if let Some(target) = Authorization::get_delegated_address(&authority_code) {
                 // Add to cache
                 self.metadata_mut().add_authority(authority, target);
@@ -729,7 +906,8 @@ impl<'backend, 'config, B: Backend> MemoryStackState<'backend, 'config, B> {
         }
     }
 
-    /// Returns a mutable reference to an account given its address
+    /// Returns this frame's journal entry. Editing account data preserves the code's
+    /// cached hash; replacing its `code` selects a different code version.
     pub fn account_mut(&mut self, address: H160) -> &mut MemoryStackAccount {
         self.substate.account_mut(address, self.backend)
     }
@@ -738,8 +916,8 @@ impl<'backend, 'config, B: Backend> MemoryStackState<'backend, 'config, B> {
     pub fn deconstruct(
         self,
     ) -> (
-        impl IntoIterator<Item=Apply<impl IntoIterator<Item=(H256, H256)> + use < B >>> + use < B >,
-        impl IntoIterator<Item=Log> + use < B >,
+        impl IntoIterator<Item = Apply<impl IntoIterator<Item = (H256, H256)> + use<B>>> + use<B>,
+        impl IntoIterator<Item = Log> + use<B>,
     ) {
         self.substate.deconstruct(self.backend)
     }
@@ -757,15 +935,27 @@ impl<'backend, 'config, B: Backend> MemoryStackState<'backend, 'config, B> {
 
 #[cfg(test)]
 mod tests {
+    use super::{CodeWithLazyHash, JournalCode, MemoryStackState, MemoryStackSubstate};
     use crate::Config;
     use crate::backend::{
-        Backend, KECCAK_EMPTY, MemoryAccount, MemoryBackend, MemoryVicinity, code_hash_of,
+        Apply, Backend, KECCAK_EMPTY, MemoryAccount, MemoryBackend, MemoryVicinity, code_hash_of,
     };
     use crate::executor::stack::StackState;
     use crate::executor::stack::executor::StackSubstateMetadata;
-    use crate::executor::stack::memory::MemoryStackState;
     use crate::prelude::*;
-    use primitive_types::{H160, U256};
+    use primitive_types::{H160, H256, U256};
+
+    // Inspect this frame's own entry: a fallback to the parent would mask a missing child entry.
+    fn shared_code<'a>(
+        state: &'a MemoryStackState<'_, '_, impl Backend>,
+        address: H160,
+    ) -> &'a Rc<CodeWithLazyHash> {
+        let account = &state.substate.accounts[&address];
+        let JournalCode::Bytecode(code) = &account.code else {
+            panic!("expected shared code in the current frame");
+        };
+        code
+    }
 
     fn memory_vicinity() -> MemoryVicinity {
         MemoryVicinity {
@@ -784,6 +974,562 @@ mod tests {
             chain_id: U256::from(1),
             blob_hashes: vec![],
         }
+    }
+
+    #[test]
+    fn export_groups_storage_only_accounts_and_skips_deleted_slots() {
+        let config = Config::prague();
+        let vicinity = memory_vicinity();
+        let [first, deleted, created, last] = [1, 2, 3, 4].map(H160::repeat_byte);
+        let account = MemoryAccount {
+            balance: 42.into(),
+            ..MemoryAccount::default()
+        };
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::from([(first, account)]));
+        let mut frame = MemoryStackSubstate::new(StackSubstateMetadata::new(0, &config));
+        let lo = H256::zero();
+        let hi = H256::repeat_byte(0xff);
+        frame.set_storage(first, hi, lo);
+        frame.set_storage(first, lo, hi);
+        frame.set_storage(deleted, hi, hi);
+        frame.set_deleted(deleted);
+        frame.set_code(created, vec![1], &backend);
+        frame.set_created(created);
+        frame.set_storage(last, lo, hi);
+        let (applies, _) = frame.deconstruct(&backend);
+        let mut changes = Vec::new();
+        let mut removals = Vec::new();
+
+        for apply in applies {
+            match apply {
+                Apply::Modify {
+                    address,
+                    basic,
+                    storage,
+                    reset_storage,
+                    ..
+                } => {
+                    changes.push((
+                        address,
+                        basic.balance,
+                        storage.into_iter().collect::<Vec<_>>(),
+                        reset_storage,
+                    ));
+                }
+                Apply::Delete { address } => removals.push(address),
+            }
+        }
+
+        assert_eq!(removals, [deleted]);
+        assert_eq!(
+            changes,
+            [
+                (first, 42.into(), vec![(lo, hi), (hi, lo)], false),
+                (created, 0.into(), vec![], true),
+                (last, 0.into(), vec![(lo, hi)], false),
+            ]
+        );
+    }
+
+    #[test]
+    fn child_wins_on_commit_but_a_later_ancestor_rollback_discards_the_merge() {
+        let config = Config::prague();
+        let addr = H160::repeat_byte(0xaa);
+        let key = H256::zero();
+
+        for (parent_size, child_size) in [(1, 12), (12, 1), (6, 12), (12, 12)] {
+            let mut frame = MemoryStackSubstate::new(StackSubstateMetadata::new(0, &config));
+            frame.enter(0, false);
+
+            for i in 0..parent_size {
+                let slot = H256::repeat_byte(i);
+                frame.set_storage(addr, slot, H256::repeat_byte(1));
+                frame.set_tstorage(addr, slot, 1.into());
+                frame.metadata.add_authority(H160::repeat_byte(i), addr);
+            }
+
+            frame.enter(0, false);
+
+            for i in 0..child_size {
+                let slot = H256::repeat_byte(i);
+                frame.set_storage(addr, slot, H256::repeat_byte(2));
+                frame.set_tstorage(addr, slot, 2.into());
+                frame
+                    .metadata
+                    .add_authority(H160::repeat_byte(i), H160::zero());
+            }
+
+            frame.metadata.access_address(addr);
+            frame.metadata.access_storage(addr, key);
+            frame.set_created(addr);
+            frame.set_deleted(addr);
+            frame.log(addr, vec![], vec![1]);
+            frame.exit_commit().unwrap();
+
+            for i in 0..parent_size.max(child_size) {
+                let slot = H256::repeat_byte(i);
+                let value = if i < child_size { 2 } else { 1 };
+                let target = if i < child_size { H160::zero() } else { addr };
+
+                assert_eq!(
+                    frame.known_storage(addr, slot),
+                    Some(H256::repeat_byte(value))
+                );
+                assert_eq!(frame.get_tstorage(addr, slot), value.into());
+                assert_eq!(
+                    frame.get_authority_target_recursive(H160::repeat_byte(i)),
+                    Some(target)
+                );
+            }
+
+            assert!(!frame.is_cold(addr));
+            assert!(!frame.is_storage_cold(addr, key));
+            assert!(frame.is_created(addr));
+            assert!(frame.deleted(addr));
+            assert_eq!(frame.logs().len(), 1);
+
+            frame.exit_revert().unwrap();
+
+            assert_eq!(frame.known_storage(addr, key), None);
+            assert_eq!(frame.get_tstorage(addr, key), U256::zero());
+            assert_eq!(frame.get_authority_target_recursive(H160::zero()), None);
+            assert!(frame.is_cold(addr));
+            assert!(frame.is_storage_cold(addr, key));
+            assert!(!frame.is_created(addr));
+            assert!(!frame.deleted(addr));
+            assert_eq!(frame.logs(), []);
+        }
+    }
+
+    #[test]
+    fn a_committed_reset_removes_both_endpoint_slots_only_for_its_address() {
+        let config = Config::prague();
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+        let mut frame = MemoryStackSubstate::new(StackSubstateMetadata::new(0, &config));
+        let [before, reset, after] = [1, 2, 3].map(H160::repeat_byte);
+        let lo = H256::zero();
+        let hi = H256::repeat_byte(0xff);
+        let old = H256::repeat_byte(1);
+        let new = H256::repeat_byte(2);
+
+        for address in [before, reset, after] {
+            frame.set_storage(address, lo, old);
+            frame.set_storage(address, hi, old);
+        }
+
+        frame.enter(0, false);
+        frame.reset_storage(reset, &backend);
+        frame.set_storage(reset, hi, new);
+        frame.exit_commit().unwrap();
+
+        assert_eq!(frame.known_storage(before, hi), Some(old));
+        assert_eq!(frame.known_storage(reset, lo), Some(H256::zero()));
+        assert_eq!(frame.known_storage(reset, hi), Some(new));
+        assert_eq!(frame.known_storage(after, lo), Some(old));
+    }
+
+    #[test]
+    fn first_hash_read_in_a_reverting_child_populates_the_parent_cache() {
+        let address = H160::from_low_u64_be(1);
+        let code = vec![0x60; 24_576];
+        let expected = code_hash_of(&code);
+        let config = Config::osaka();
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+        let mut state = MemoryStackState::new(StackSubstateMetadata::new(0, &config), &backend);
+        state.set_code(address, code);
+        let parent = Rc::clone(shared_code(&state, address));
+
+        assert_eq!(parent.hash.get(), None);
+
+        state.enter(0, false);
+        state.touch(address);
+        state.enter(0, false);
+        state.touch(address);
+
+        assert!(Rc::ptr_eq(&parent, shared_code(&state, address)));
+        assert_eq!(parent.hash.get(), None);
+        assert_eq!(state.code_hash(address), expected);
+
+        state.exit_revert().unwrap();
+        state.exit_discard().unwrap();
+
+        // Inspect the parent before another code_hash call can fill a missing cache.
+        let restored = shared_code(&state, address);
+
+        assert!(Rc::ptr_eq(restored, &parent));
+        assert_eq!(restored.hash.get(), Some(&expected));
+    }
+
+    #[test]
+    fn a_child_commit_reuses_unhashed_code_and_its_original_buffer() {
+        let address = H160::from_low_u64_be(1);
+        let code = vec![0x5b; 24_576];
+        let buffer = code.as_ptr();
+        let config = Config::osaka();
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+        let mut state = MemoryStackState::new(StackSubstateMetadata::new(0, &config), &backend);
+        state.set_code(address, code);
+        let parent = Rc::clone(shared_code(&state, address));
+        state.enter(0, false);
+        state.touch(address);
+        let child = shared_code(&state, address);
+
+        assert!(state.has_code(address));
+        assert!(Rc::ptr_eq(&parent, child));
+        assert_eq!(child.code.as_ptr(), buffer);
+        assert_eq!(child.hash.get(), None);
+
+        state.exit_commit().unwrap();
+        let committed = shared_code(&state, address);
+
+        assert!(Rc::ptr_eq(committed, &parent));
+        assert_eq!(committed.hash.get(), None);
+    }
+
+    #[test]
+    fn replacing_code_creates_an_independent_lazy_version() {
+        let address = H160::from_low_u64_be(1);
+        let config = Config::osaka();
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+
+        for commit in [false, true] {
+            let mut state = MemoryStackState::new(StackSubstateMetadata::new(0, &config), &backend);
+            state.set_code(address, vec![0x00]);
+            let original = Rc::clone(shared_code(&state, address));
+            state.enter(0, false);
+            state.set_code(address, vec![0x5b]);
+            let replacement = Rc::clone(shared_code(&state, address));
+
+            assert!(!Rc::ptr_eq(&original, &replacement));
+            assert_eq!(replacement.hash.get(), None);
+
+            let expected = code_hash_of(&[0x5b]);
+
+            assert_eq!(state.code_hash(address), expected);
+            assert_eq!(replacement.hash.get(), Some(&expected));
+            assert_eq!(original.hash.get(), None);
+
+            if commit {
+                state.exit_commit().unwrap();
+
+                assert!(Rc::ptr_eq(shared_code(&state, address), &replacement));
+                assert_eq!(state.code_hash(address), expected);
+            } else {
+                state.exit_revert().unwrap();
+
+                assert!(Rc::ptr_eq(shared_code(&state, address), &original));
+                assert_eq!(state.code_hash(address), code_hash_of(&[0x00]));
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_hashed_code_does_not_reuse_the_previous_hash() {
+        let address = H160::from_low_u64_be(1);
+        let config = Config::osaka();
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+        let mut state = MemoryStackState::new(StackSubstateMetadata::new(0, &config), &backend);
+        state.set_code(address, vec![0x00]);
+
+        assert_eq!(state.code_hash(address), code_hash_of(&[0x00]));
+
+        state.set_code(address, vec![0x5b]);
+
+        assert!(shared_code(&state, address).hash.get().is_none());
+        assert_eq!(state.code_hash(address), code_hash_of(&[0x5b]));
+    }
+
+    #[test]
+    fn public_account_edits_replace_only_the_child_code() {
+        let address = H160::from_low_u64_be(1);
+        let config = Config::osaka();
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+        let mut state = MemoryStackState::new(StackSubstateMetadata::new(0, &config), &backend);
+        state.set_code(address, vec![0x00]);
+        let expected = state.code_hash(address);
+        let original = Rc::clone(shared_code(&state, address));
+
+        state.enter(0, false);
+        state.account_mut(address).basic.balance = U256::one();
+
+        assert!(Rc::ptr_eq(shared_code(&state, address), &original));
+
+        state.account_mut(address).code = vec![0x5b].into();
+        let replacement = shared_code(&state, address);
+        let replacement_hash = code_hash_of(&[0x5b]);
+
+        assert_eq!(replacement.hash.get(), None);
+        assert_eq!(state.code_hash(address), replacement_hash);
+        assert_eq!(replacement.hash.get(), Some(&replacement_hash));
+
+        state.exit_revert().unwrap();
+
+        assert!(Rc::ptr_eq(shared_code(&state, address), &original));
+        assert_eq!(original.hash.get(), Some(&expected));
+        assert_eq!(state.code_hash(address), expected);
+    }
+
+    #[test]
+    fn touching_an_account_keeps_backend_code_until_replaced() {
+        let address = H160::from_low_u64_be(1);
+        let config = Config::osaka();
+        let vicinity = memory_vicinity();
+        let account = MemoryAccount {
+            code: vec![0x5b],
+            ..MemoryAccount::default()
+        };
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::from([(address, account)]));
+        let mut state = MemoryStackState::new(StackSubstateMetadata::new(0, &config), &backend);
+
+        state.touch(address);
+
+        assert!(matches!(
+            state.substate.journaled_code(address),
+            JournalCode::NotSet
+        ));
+        assert_eq!(state.code_hash(address), code_hash_of(&[0x5b]));
+        assert!(matches!(
+            state.substate.journaled_code(address),
+            JournalCode::NotSet
+        ));
+
+        state.set_code(address, vec![0x00]);
+        state.set_code(address, Vec::new());
+
+        assert_eq!(state.code_hash(address), KECCAK_EMPTY);
+        assert!(matches!(
+            state.substate.journaled_code(address),
+            JournalCode::Empty
+        ));
+    }
+
+    #[test]
+    fn reverting_calls_cache_the_created_code_hash() {
+        use crate::executor::stack::StackExecutor;
+
+        // ADDRESS; EXTCODEHASH; MSTORE(0); REVERT(0, 32), padded to maximum code size.
+        let mut runtime = vec![0x30, 0x3f, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xfd];
+        runtime.resize(24_576, 0);
+        let expected = code_hash_of(&runtime);
+        let mut init = vec![
+            0x61, 0x60, 0, 0x61, 0, 15, 0x60, 0, 0x39, 0x61, 0x60, 0, 0x60, 0, 0xf3,
+        ];
+        init.extend_from_slice(&runtime);
+        let len = u16::try_from(init.len()).unwrap().to_be_bytes();
+        // Copy appended initcode, CREATE, and save the returned address at memory[32].
+        let mut code = vec![
+            0x61, len[0], len[1], 0x61, 0, 0, 0x60, 0, 0x39, 0x61, len[0], len[1], 0x60, 0, 0x60,
+            0, 0xf0, 0x60, 32, 0x52,
+        ];
+
+        for i in 0..100_u16 {
+            let offset = (64 + i * 64).to_be_bytes();
+            code.extend_from_slice(&[
+                0x60, 32, 0x61, offset[0], offset[1], 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 32, 0x51,
+                0x61, 0x07, 0xd0, 0xf1,
+            ]);
+            let status_offset = (96 + i * 64).to_be_bytes();
+            code.extend_from_slice(&[0x61, status_offset[0], status_offset[1], 0x52]);
+        }
+
+        // Return the created address followed by the 100 (hash, status) pairs.
+        code.extend_from_slice(&[0x61, 0x19, 0x20, 0x60, 32, 0xf3]);
+        let init_offset = u16::try_from(code.len()).unwrap().to_be_bytes();
+        code[4..6].copy_from_slice(&init_offset);
+        code.extend_from_slice(&init);
+        let caller = H160::from_low_u64_be(0xca);
+        let creator = H160::from_low_u64_be(0xcc);
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(
+            &vicinity,
+            BTreeMap::from([
+                (caller, MemoryAccount::default()),
+                (
+                    creator,
+                    MemoryAccount {
+                        code,
+                        ..MemoryAccount::default()
+                    },
+                ),
+            ]),
+        );
+
+        let config = Config::osaka();
+        let limit = 10_000_000;
+        let state = MemoryStackState::new(StackSubstateMetadata::new(limit, &config), &backend);
+        let mut executor = StackExecutor::new_with_precompiles(state, &config, &());
+        let (reason, output) = executor.transact_call(
+            caller,
+            creator,
+            U256::zero(),
+            Vec::new(),
+            limit,
+            Vec::new(),
+            Vec::new(),
+        );
+
+        assert!(reason.is_succeed(), "{reason:?}");
+        assert_eq!(output.len(), 6_432);
+
+        let (address, results) = output.split_at(32);
+        let created = H160::from(H256::from_slice(address));
+
+        // Only the reverted calls read the hash. Inspect their shared cell without filling it.
+        assert_eq!(
+            shared_code(executor.state(), created).hash.get(),
+            Some(&expected)
+        );
+
+        for result in results.as_chunks::<64>().0 {
+            assert_eq!(&result[..32], expected.as_bytes());
+            assert_eq!(&result[32..], &[0; 32]); // Every CALL reverted with its hash as data.
+        }
+    }
+
+    #[test]
+    fn created_code_hash_remains_cached_after_repeated_extcodehash() {
+        use crate::executor::stack::StackExecutor;
+
+        let caller = H160::from_low_u64_be(0xca);
+        let creator = H160::from_low_u64_be(0xcc);
+        // Store the six-byte initcode RETURN(0, 24576), then CREATE from that slice.
+        let mut code = vec![
+            0x65, 0x61, 0x60, 0, 0x60, 0, 0xf3, 0x60, 0, 0x52, 0x60, 6, 0x60, 26, 0x60, 0, 0xf0,
+        ];
+
+        for _ in 0..100 {
+            code.extend_from_slice(&[0x80, 0x3f, 0x50]); // DUP1; EXTCODEHASH; POP.
+        }
+
+        code.extend_from_slice(&[0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3]);
+        let expected = code_hash_of(&vec![0; 24_576]);
+        let config = Config::osaka();
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(
+            &vicinity,
+            BTreeMap::from([
+                (caller, MemoryAccount::default()),
+                (
+                    creator,
+                    MemoryAccount {
+                        code,
+                        ..MemoryAccount::default()
+                    },
+                ),
+            ]),
+        );
+
+        let limit = 10_000_000;
+        let state = MemoryStackState::new(StackSubstateMetadata::new(limit, &config), &backend);
+        let mut executor = StackExecutor::new_with_precompiles(state, &config, &());
+        let (reason, output) = executor.transact_call(
+            caller,
+            creator,
+            U256::zero(),
+            Vec::new(),
+            limit,
+            Vec::new(),
+            Vec::new(),
+        );
+
+        assert!(reason.is_succeed(), "{reason:?}");
+
+        let created = H160::from(H256::from_slice(&output));
+
+        assert!(!created.is_zero());
+        assert_eq!(executor.state().code(created).len(), 24_576);
+        assert_eq!(
+            shared_code(executor.state(), created).hash.get(),
+            Some(&expected)
+        );
+        assert_eq!(executor.state().code_hash(created), expected);
+    }
+
+    #[test]
+    fn reverting_delegated_call_caches_the_last_designator_hash() {
+        use crate::executor::stack::{Authorization, StackExecutor};
+
+        let caller = H160::from_low_u64_be(0xca);
+        let authority = H160::from_low_u64_be(0xaa);
+        let old_target = H160::from_low_u64_be(0xd1);
+        let target = H160::from_low_u64_be(0xd2);
+        // Delegated code runs at the authority address and reverts with EXTCODEHASH(ADDRESS).
+        let delegate = MemoryAccount {
+            code: vec![0x30, 0x3f, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xfd],
+            ..MemoryAccount::default()
+        };
+        let config = Config::prague();
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::from([(target, delegate)]));
+        let limit = 200_000;
+        let state = MemoryStackState::new(StackSubstateMetadata::new(limit, &config), &backend);
+        let mut executor = StackExecutor::new_with_precompiles(state, &config, &());
+        let mut designator = vec![0xef, 0x01, 0x00];
+        designator.extend_from_slice(target.as_bytes());
+        let expected = code_hash_of(&designator);
+        let (reason, output) = executor.transact_call(
+            caller,
+            authority,
+            U256::zero(),
+            Vec::new(),
+            limit,
+            Vec::new(),
+            vec![
+                Authorization::new(authority, old_target, 0, true),
+                Authorization::new(authority, target, 1, true),
+            ],
+        );
+
+        assert!(reason.is_revert(), "{reason:?}");
+        assert_eq!(output, expected.as_bytes());
+        assert_eq!(executor.state().basic(authority).nonce, U256::from(2));
+        assert_eq!(executor.state().code(authority), designator);
+        assert_eq!(
+            shared_code(executor.state(), authority).hash.get(),
+            Some(&expected)
+        );
+    }
+
+    #[test]
+    fn clearing_a_delegation_leaves_no_hash_cell() {
+        use crate::executor::stack::{Authorization, StackExecutor};
+
+        let caller = H160::from_low_u64_be(0xca);
+        let authority = H160::from_low_u64_be(0xaa);
+        let target = H160::from_low_u64_be(0xd1);
+        let config = Config::prague();
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+        let limit = 200_000;
+        let state = MemoryStackState::new(StackSubstateMetadata::new(limit, &config), &backend);
+        let mut executor = StackExecutor::new_with_precompiles(state, &config, &());
+        let (reason, _) = executor.transact_call(
+            caller,
+            authority,
+            U256::zero(),
+            Vec::new(),
+            limit,
+            Vec::new(),
+            vec![
+                Authorization::new(authority, target, 0, true),
+                Authorization::new(authority, H160::zero(), 1, true),
+            ],
+        );
+
+        assert!(reason.is_succeed(), "{reason:?}");
+        assert_eq!(executor.state().basic(authority).nonce, U256::from(2));
+        assert_eq!(executor.state().code(authority), Vec::<u8>::new());
+        assert_eq!(executor.state().code_hash(authority), KECCAK_EMPTY);
+        assert!(matches!(
+            executor.state().substate.journaled_code(authority),
+            JournalCode::Empty
+        ));
     }
 
     #[test]
@@ -879,34 +1625,39 @@ mod tests {
         let metadata = StackSubstateMetadata::new(0, &config);
 
         let mut stack_state = MemoryStackState::new(metadata, &backend);
+
         assert!(stack_state.is_empty(addr1));
         assert!(!stack_state.is_empty(addr2));
 
         // Accounts cached
         stack_state.deposit(addr1, U256::one());
         stack_state.deposit(addr2, U256::one());
+
         // Cached account
         assert!(!stack_state.is_empty(addr1));
 
-        // Ensure that code will pass `is_some` check to catch data from backend.
-        let acc1 = stack_state.substate.accounts.get(&addr1).unwrap();
-        let acc2 = stack_state.substate.accounts.get(&addr2).unwrap();
+        // Updating balances leaves the backend code unchanged.
+        let acc1 = stack_state.substate.known_account(addr1).unwrap();
+        let acc2 = stack_state.substate.known_account(addr2).unwrap();
+
         assert_eq!(acc1.basic.balance, U256::one());
-        assert!(acc1.code.is_none());
+        assert!(matches!(acc1.code, JournalCode::NotSet));
         assert_eq!(acc2.basic.balance, U256::one());
         // NOTE: code is not cached
-        assert!(acc2.code.is_none());
+        assert!(matches!(acc2.code, JournalCode::NotSet));
 
         stack_state.reset_balance(addr1);
+
         // Get from cache and code from backend.
         assert!(stack_state.is_empty(addr1));
         assert_eq!(stack_state.code(addr1), Vec::<u8>::new());
 
         stack_state.reset_balance(addr2);
-        let acc2 = stack_state.substate.accounts.get(&addr2).unwrap();
+        let acc2 = stack_state.substate.known_account(addr2).unwrap();
+
         assert_eq!(acc2.basic.balance, U256::zero());
         // NOTE: code is not cached
-        assert!(acc2.code.is_none());
+        assert!(matches!(acc2.code, JournalCode::NotSet));
         // Get code from backend, but in backend code is not empty, so account is not empty.
         assert!(!stack_state.is_empty(addr2));
         // Get code from backend, but in backend code is not empty
@@ -922,14 +1673,39 @@ mod tests {
         }
     }
 
-    /// `has_code` is `code_hash != KECCAK_EMPTY`, and `code_hash` is the hash of `code`.
+    /// `has_code` is `code_hash != KECCAK_EMPTY`, `code_hash` is the hash of `code`, and
+    /// `code_rc` holds the bytes of `code`.
     fn assert_code_invariants<B: Backend>(
         stack_state: &MemoryStackState<'_, '_, B>,
         address: H160,
     ) {
         let code_hash = stack_state.code_hash(address);
+
         assert_eq!(code_hash, code_hash_of(&stack_state.code(address)));
         assert_eq!(stack_state.has_code(address), code_hash != KECCAK_EMPTY);
+        assert_eq!(*stack_state.code_rc(address), stack_state.code(address));
+    }
+
+    #[test]
+    fn code_rc_copies_journaled_code_on_every_read() {
+        let address = H160::from_low_u64_be(1);
+        let new_code = vec![0x60, 0x01, 0x00];
+        let state = BTreeMap::from([(address, account(0, 0, vec![0x42]))]);
+
+        let vicinity = memory_vicinity();
+        let backend = MemoryBackend::new(&vicinity, state);
+        let config = Config::osaka();
+        let metadata = StackSubstateMetadata::new(0, &config);
+
+        let mut stack_state = MemoryStackState::new(metadata, &backend);
+        stack_state.set_code(address, new_code.clone());
+        let first = stack_state.code_rc(address);
+        let second = stack_state.code_rc(address);
+
+        // Code set in this transaction is never the allocation another read returns.
+        assert_eq!(*first, new_code);
+        assert_eq!(Rc::strong_count(&first), 1);
+        assert!(!Rc::ptr_eq(&first, &second));
     }
 
     #[test]
@@ -949,6 +1725,7 @@ mod tests {
         let metadata = StackSubstateMetadata::new(0, &config);
 
         let mut stack_state = MemoryStackState::new(metadata, &backend);
+
         assert_eq!(stack_state.code_hash(eoa), KECCAK_EMPTY);
         assert!(!stack_state.has_code(eoa));
         assert_eq!(stack_state.code_hash(absent), KECCAK_EMPTY);
@@ -959,17 +1736,19 @@ mod tests {
         // A cached account without code changes still answers from the backend.
         stack_state.deposit(contract, U256::one());
         stack_state.deposit(absent, U256::one());
+
         assert!(
             stack_state
                 .substate
                 .accounts
                 .values()
-                .all(|account| account.code.is_none())
+                .all(|account| matches!(account.code, JournalCode::NotSet))
         );
         assert_eq!(stack_state.code_hash(contract), code_hash_of(&code));
         assert!(stack_state.has_code(contract));
         assert_eq!(stack_state.code_hash(absent), KECCAK_EMPTY);
         assert!(!stack_state.has_code(absent));
+
         for address in [eoa, contract, absent] {
             assert_code_invariants(&stack_state, address);
         }
@@ -991,11 +1770,13 @@ mod tests {
         let metadata = StackSubstateMetadata::new(0, &config);
 
         let mut stack_state = MemoryStackState::new(metadata, &backend);
+
         assert!(stack_state.is_empty(eoa));
         assert!(!stack_state.is_empty(contract));
 
         // Code set in the substate shadows the backend.
         stack_state.set_code(eoa, new_code.clone());
+
         assert_eq!(stack_state.code_hash(eoa), code_hash_of(&new_code));
         assert!(stack_state.has_code(eoa));
         assert!(!stack_state.is_empty(eoa));
@@ -1003,6 +1784,7 @@ mod tests {
 
         // Cleared code makes the account empty although the backend still holds code.
         stack_state.set_code(contract, Vec::new());
+
         assert_eq!(stack_state.code_hash(contract), KECCAK_EMPTY);
         assert!(!stack_state.has_code(contract));
         assert!(stack_state.is_empty(contract));
@@ -1027,8 +1809,11 @@ mod tests {
         // A reverted substate drops its code change.
         stack_state.enter(0, false);
         stack_state.set_code(address, new_code.clone());
+
         assert_eq!(stack_state.code_hash(address), code_hash_of(&new_code));
+
         stack_state.exit_revert().unwrap();
+
         assert_eq!(stack_state.code_hash(address), code_hash_of(&code));
         assert!(stack_state.has_code(address));
 
@@ -1036,10 +1821,13 @@ mod tests {
         stack_state.enter(0, false);
         stack_state.set_code(address, Vec::new());
         stack_state.enter(0, false);
+
         assert_eq!(stack_state.code_hash(address), KECCAK_EMPTY);
         assert!(!stack_state.has_code(address));
+
         stack_state.exit_commit().unwrap();
         stack_state.exit_commit().unwrap();
+
         assert_eq!(stack_state.code_hash(address), KECCAK_EMPTY);
         assert!(!stack_state.has_code(address));
         assert!(stack_state.is_empty(address));

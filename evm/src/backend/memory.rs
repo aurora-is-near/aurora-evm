@@ -91,7 +91,7 @@ impl<'vicinity> MemoryBackend<'vicinity> {
         &self.state
     }
 
-    /// Get a mutable reference to the underlying `BTreeMap` storing the state.
+    /// Get mutable access to the underlying state.
     pub const fn state_mut(&mut self) -> &mut BTreeMap<H160, MemoryAccount> {
         &mut self.state
     }
@@ -160,7 +160,7 @@ impl Backend for MemoryBackend<'_> {
     fn code_hash(&self, address: H160) -> H256 {
         self.state
             .get(&address)
-            .map_or(KECCAK_EMPTY, |v| code_hash_of(&v.code))
+            .map_or(KECCAK_EMPTY, |account| code_hash_of(&account.code))
     }
 
     fn has_code(&self, address: H160) -> bool {
@@ -179,8 +179,8 @@ impl Backend for MemoryBackend<'_> {
             .is_none_or(|v| v.storage.is_empty())
     }
 
-    fn original_storage(&self, address: H160, index: H256) -> Option<H256> {
-        Some(self.storage(address, index))
+    fn original_storage(&self, address: H160, index: H256) -> H256 {
+        self.storage(address, index)
     }
     fn blob_gas_price(&self) -> Option<u128> {
         self.vicinity.blob_gas_price
@@ -211,7 +211,7 @@ impl ApplyBackend for MemoryBackend<'_> {
                         account.balance = basic.balance;
                         account.nonce = basic.nonce;
                         if let Some(code) = code {
-                            account.code = code;
+                            account.code = code.into_bytes();
                         }
 
                         if reset_storage {
@@ -324,6 +324,33 @@ mod tests {
     }
 
     #[test]
+    fn code_export_preserves_a_cache_hit_without_forcing_a_miss() {
+        use crate::executor::stack::{MemoryStackState, StackState, StackSubstateMetadata};
+
+        let config = crate::Config::prague();
+        let vicinity = vicinity();
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+        let address = H160::from_low_u64_be(1);
+
+        for read in [false, true] {
+            let mut state = MemoryStackState::new(StackSubstateMetadata::new(0, &config), &backend);
+            state.set_code(address, vec![0x5b]);
+            let expected_cache = read.then(|| state.code_hash(address));
+            let (updates, _) = state.deconstruct();
+            let update = updates.into_iter().next().unwrap();
+            let Apply::Modify {
+                code: Some(code), ..
+            } = update
+            else {
+                panic!("expected installed bytecode");
+            };
+
+            assert_eq!(code.cached_hash, expected_cache);
+            assert_eq!(code.into_parts(), (vec![0x5b], code_hash_of(&[0x5b])));
+        }
+    }
+
+    #[test]
     fn applied_code_changes_the_code_hash() {
         let address = H160::from_low_u64_be(1);
         let code = vec![0x60, 0x01, 0x00];
@@ -336,7 +363,7 @@ mod tests {
                     balance: U256::zero(),
                     nonce: U256::one(),
                 },
-                code,
+                code: code.map(Into::into),
                 storage: Vec::<(H256, H256)>::new(),
                 reset_storage: false,
             }]

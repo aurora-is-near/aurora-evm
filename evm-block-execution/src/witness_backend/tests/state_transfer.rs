@@ -84,8 +84,8 @@ fn post_state_changes_do_not_replace_pre_state_proofs() {
         [
             Apply::Modify {
                 address: changed,
-                basic: basic.clone(),
-                code: Some(new_code.clone()),
+                basic,
+                code: Some(new_code.clone().into()),
                 storage: vec![(slot(2), new_value)],
                 reset_storage: true,
             },

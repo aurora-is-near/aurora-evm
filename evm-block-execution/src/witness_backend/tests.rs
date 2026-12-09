@@ -391,7 +391,7 @@ fn apply_registers_created_code_under_its_hash() {
                 balance: U256::one(),
                 nonce: U256::one(),
             },
-            code: Some(CODE.to_vec()),
+            code: Some(CODE.to_vec().into()),
             storage: Vec::<(H256, H256)>::new(),
             reset_storage: false,
         }],
@@ -478,7 +478,7 @@ fn delete_and_empty_pruning_record_proven_absence() {
                     nonce: U256::zero(),
                 },
                 // Clearing the code is what makes it EIP-161 empty.
-                code: Some(Vec::new()),
+                code: Some(Vec::new().into()),
                 storage: Vec::<(H256, H256)>::new(),
                 reset_storage: true,
             },

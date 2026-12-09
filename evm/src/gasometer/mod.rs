@@ -40,10 +40,14 @@ macro_rules! event {
     ($x:expr) => {};
 }
 
+#[cfg(test)]
+mod call_pricing_tests;
 mod consts;
 mod costs;
 mod memory;
 mod utils;
+
+pub(crate) use costs::{call_checks_account, code_deposit_cost};
 
 use crate::core::utils::U256_ZERO;
 use crate::core::{ExitError, Opcode, Stack};
@@ -224,10 +228,8 @@ impl<'config> Gasometer<'config> {
         Ok(())
     }
 
-    /// Record refund for `authority` - EIP-7702
-    /// `refunded_accounts` represent count of valid `authority`  accounts.
-    /// Estimate mode records zero, as it does for opcode refunds, so authorization refunds
-    /// do not reduce the gas estimate. Execution mode retains the EIP-7702 refund.
+    /// Records the EIP-7702 refund for eligible authorizations.
+    /// In estimate mode, records zero instead, as it does for opcode refunds.
     ///
     /// ## Errors
     /// Return `ExitError` if `record_refund` operation fails.
@@ -244,15 +246,15 @@ impl<'config> Gasometer<'config> {
         self.record_refund(refund)
     }
 
-    /// Record `CREATE` code deposit.
+    /// Charge for depositing `len` bytes of contract code.
     ///
     /// # Errors
-    /// Return `ExitError`
-    /// NOTE: in that context usize->u64 `as_conversions` is save
-    #[allow(clippy::as_conversions)]
+    /// Returns `OutOfGas` and fails the gasometer if the cost overflows or exceeds
+    /// the remaining gas. A previously failed gasometer retains its error.
     #[inline]
     pub fn record_deposit(&mut self, len: usize) -> Result<(), ExitError> {
-        let cost = len as u64 * u64::from(consts::G_CODEDEPOSIT);
+        self.inner.as_ref().map_err(Clone::clone)?;
+        let cost = try_or_fail!(self.inner, code_deposit_cost(len));
         self.record_cost(cost)
     }
 
@@ -394,10 +396,12 @@ impl<'config> Gasometer<'config> {
         Ok(())
     }
 
-    /// Record opcode stipend.
+    /// Subtracts the child's unused gas from the caller's recorded gas usage.
+    /// Memory expansion charges are unchanged.
     ///
     /// # Errors
-    /// Return `ExitError` that is thrown by gasometer gas calculation errors.
+    /// Preserves an existing error. If `stipend` exceeds the recorded usage excluding
+    /// memory expansion, the meter fails with `OutOfGas`.
     #[inline]
     pub fn record_stipend(&mut self, stipend: u64) -> Result<(), ExitError> {
         event!(RecordStipend {
@@ -405,8 +409,12 @@ impl<'config> Gasometer<'config> {
             snapshot: self.snapshot(),
         });
 
-        self.inner_mut()?.used_gas -= stipend;
-        log_gas!(self, "record_stipent: {}", stipend);
+        let inner = self.inner_mut()?;
+        let Some(used_gas) = inner.used_gas.checked_sub(stipend) else {
+            return Err(self.fail());
+        };
+        inner.used_gas = used_gas;
+        log_gas!(self, "record_stipend: {}", stipend);
         Ok(())
     }
 
@@ -930,13 +938,9 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
                 gas: stack.peek(0)?,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists: {
-                    handler.record_external_operation(crate::core::ExternalOperation::IsEmpty)?;
-                    handler.exists(target)
-                },
             }
         }
-        Opcode::STATICCALL => {
+        Opcode::STATICCALL if config.has_static_call => {
             let target = stack.peek_h256(1)?.into();
             call_memory = Some(peek_memory_cost(stack, 2, 3)?.join(peek_memory_cost(stack, 4, 5)?));
             let target_is_cold = handler.is_cold(target, None);
@@ -950,12 +954,9 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
                 gas: stack.peek(0)?,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists: {
-                    handler.record_external_operation(crate::core::ExternalOperation::IsEmpty)?;
-                    handler.exists(target)
-                },
             }
         }
+        Opcode::STATICCALL => GasCost::Invalid(opcode),
         Opcode::SHA3 => GasCost::Sha3 {
             len: stack.peek(1)?,
         },
@@ -996,10 +997,6 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
                 gas: stack.peek(0)?,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists: {
-                    handler.record_external_operation(crate::core::ExternalOperation::IsEmpty)?;
-                    handler.exists(target)
-                },
             }
         }
         Opcode::DELEGATECALL => GasCost::Invalid(opcode),
@@ -1013,10 +1010,10 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
         Opcode::SSTORE if !is_static => {
             let index = stack.peek_h256(0)?;
             let value = stack.peek_h256(1)?;
+            let net_metering = config.sstore_gas_metering;
             // EIP-2200: the store needs strictly more than the call stipend, checked before its
             // slot is read.
-            if !config.estimate && config.sstore_gas_metering && config.sstore_revert_under_stipend
-            {
+            if net_metering && config.sstore_revert_under_stipend {
                 check_gas(handler, config.call_stipend + 1, None)?;
             }
             let target_is_cold = handler.is_cold(address, Some(index));
@@ -1024,7 +1021,11 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
                 handler.warm_target((address, Some(index)));
             }
             GasCost::SStore {
-                original: handler.original_storage(address, index),
+                original: if net_metering {
+                    handler.original_storage(address, index)
+                } else {
+                    H256::zero()
+                },
                 current: handler.storage(address, index),
                 new: value,
                 target_is_cold,
@@ -1101,9 +1102,9 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
                 gas: stack.peek(0)?,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists: {
+                new_account_charged: call_checks_account(value, config) && {
                     handler.record_external_operation(crate::core::ExternalOperation::IsEmpty)?;
-                    handler.exists(target)
+                    !handler.exists(target)
                 },
             }
         }
@@ -1235,60 +1236,43 @@ impl Inner<'_> {
                 value,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists,
+                new_account_charged,
                 ..
             } => costs::call_cost(
                 value,
                 target_is_cold,
                 delegated_designator_is_cold,
-                true,
-                true,
-                !target_exists,
+                new_account_charged,
                 self.config,
-            ),
+            )?,
             GasCost::CallCode {
                 value,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists,
                 ..
             } => costs::call_cost(
                 value,
                 target_is_cold,
                 delegated_designator_is_cold,
-                true,
                 false,
-                !target_exists,
                 self.config,
-            ),
+            )?,
             GasCost::DelegateCall {
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists,
+                ..
+            }
+            | GasCost::StaticCall {
+                target_is_cold,
+                delegated_designator_is_cold,
                 ..
             } => costs::call_cost(
                 U256_ZERO,
                 target_is_cold,
                 delegated_designator_is_cold,
                 false,
-                false,
-                !target_exists,
                 self.config,
-            ),
-            GasCost::StaticCall {
-                target_is_cold,
-                delegated_designator_is_cold,
-                target_exists,
-                ..
-            } => costs::call_cost(
-                U256_ZERO,
-                target_is_cold,
-                delegated_designator_is_cold,
-                false,
-                true,
-                !target_exists,
-                self.config,
-            ),
+            )?,
 
             GasCost::Suicide {
                 value,
@@ -1402,8 +1386,8 @@ pub enum GasCost {
         target_is_cold: bool,
         /// True if delegated designator of authority has not been previously accessed in this transaction (EIP-7702)
         delegated_designator_is_cold: Option<bool>,
-        /// Whether the target exists.
-        target_exists: bool,
+        /// Whether this CALL pays the new-account surcharge under the active rules.
+        new_account_charged: bool,
     },
     /// Gas cost for `CALLCODE`.
     CallCode {
@@ -1415,8 +1399,6 @@ pub enum GasCost {
         target_is_cold: bool,
         /// True if delegated designator of authority has not been previously accessed in this transaction (EIP-7702)
         delegated_designator_is_cold: Option<bool>,
-        /// Whether the target exists.
-        target_exists: bool,
     },
     /// Gas cost for `DELEGATECALL`.
     DelegateCall {
@@ -1426,8 +1408,6 @@ pub enum GasCost {
         target_is_cold: bool,
         /// True if delegated designator of authority has not been previously accessed in this transaction (EIP-7702)
         delegated_designator_is_cold: Option<bool>,
-        /// Whether the target exists.
-        target_exists: bool,
     },
     /// Gas cost for `STATICCALL`.
     StaticCall {
@@ -1437,8 +1417,6 @@ pub enum GasCost {
         target_is_cold: bool,
         /// True if delegated designator of authority has not been previously accessed in this transaction (EIP-7702)
         delegated_designator_is_cold: Option<bool>,
-        /// Whether the target exists.
-        target_exists: bool,
     },
     /// Gas cost for `SUICIDE`.
     Suicide {
@@ -1453,7 +1431,8 @@ pub enum GasCost {
     },
     /// Gas cost for `SSTORE`.
     SStore {
-        /// Original value.
+        /// Transaction-entry value for net metering, including in estimate mode.
+        /// Legacy pricing supplies zero without reading original storage.
         original: H256,
         /// Current value.
         current: H256,
@@ -1582,6 +1561,66 @@ impl MemoryCost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stipend_can_return_all_opcode_gas_but_not_memory_gas() {
+        let config = Config::prague();
+        let mut meter = Gasometer::new(100, &config);
+        meter.record_cost(20).unwrap();
+        meter
+            .record_dynamic_cost(GasCost::Zero, Some(MemoryCost { offset: 0, len: 32 }))
+            .unwrap();
+        meter.record_stipend(20).unwrap();
+
+        assert_eq!(meter.total_used_gas(), 3);
+        assert_eq!(meter.gas(), 97);
+
+        let excess = meter.record_stipend(1);
+
+        assert_eq!(excess, Err(ExitError::OutOfGas));
+        assert_eq!(meter.gas(), 0);
+        assert_eq!(meter.total_used_gas(), 100);
+        assert_eq!(meter.record_stipend(0), Err(ExitError::OutOfGas));
+    }
+
+    #[test]
+    fn code_deposit_pricing_and_charging_share_the_boundary() {
+        let config = Config::frontier();
+
+        assert_eq!(code_deposit_cost(0), Ok(0));
+        assert_eq!(code_deposit_cost(100), Ok(20_000));
+
+        for budget in [19_999, 20_000, 20_001] {
+            let mut gasometer = Gasometer::new(budget, &config);
+
+            if budget < 20_000 {
+                assert_eq!(gasometer.record_deposit(100), Err(ExitError::OutOfGas));
+                assert_eq!(gasometer.gas(), 0);
+                assert_eq!(gasometer.record_deposit(0), Err(ExitError::OutOfGas));
+            } else {
+                assert_eq!(gasometer.record_deposit(100), Ok(()));
+                assert_eq!(gasometer.gas(), budget - 20_000);
+                assert_eq!(gasometer.record_deposit(0), Ok(()));
+            }
+        }
+
+        // Exercise multiplication overflow without allocating code, on targets where
+        // usize can represent such a length. On RV32 even usize::MAX fits in u64 gas.
+        if let Ok(max_len) = usize::try_from(u64::MAX / 200) {
+            assert_eq!(code_deposit_cost(max_len), Ok(u64::MAX - 15));
+            assert_eq!(code_deposit_cost(max_len + 1), Err(ExitError::OutOfGas));
+
+            let mut gasometer = Gasometer::new(u64::MAX, &config);
+
+            assert_eq!(
+                gasometer.record_deposit(max_len + 1),
+                Err(ExitError::OutOfGas)
+            );
+            assert_eq!(gasometer.record_cost(0), Err(ExitError::OutOfGas));
+        } else {
+            assert_eq!(code_deposit_cost(usize::MAX), Ok(858_993_459_000));
+        }
+    }
 
     #[test]
     fn authority_refund_is_suppressed_only_in_estimate_mode() {

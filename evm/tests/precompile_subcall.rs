@@ -3,7 +3,7 @@
 //! access is checked before the target is read, the target and its delegate are warm afterwards,
 //! the charge is the opcode's, and a static frame transfers no value.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use aurora_evm::backend::{Backend, Basic, MemoryAccount, MemoryBackend, MemoryVicinity};
@@ -15,6 +15,9 @@ use aurora_evm::{Config, Context, ExitError, ExitReason, ExitSucceed, Opcode, Tr
 use primitive_types::{H160, H256, U256};
 
 type PrecompileResult = Result<PrecompileOutput, PrecompileFailure>;
+
+#[path = "precompile_subcall/fatal.rs"]
+mod fatal;
 
 const CALLER: H160 = H160([0xca; 20]);
 /// The precompile making the subcall.
@@ -38,6 +41,7 @@ const TARGET_PRECOMPILE_GAS: u64 = 7;
 struct ReadProbe<'a> {
     inner: MemoryBackend<'a>,
     reads: RefCell<BTreeMap<H160, usize>>,
+    target_exists_reads: Cell<usize>,
 }
 
 impl ReadProbe<'_> {
@@ -89,6 +93,10 @@ impl Backend for ReadProbe<'_> {
         self.inner.chain_id()
     }
     fn exists(&self, address: H160) -> bool {
+        if address == TARGET {
+            self.target_exists_reads
+                .set(self.target_exists_reads.get() + 1);
+        }
         self.read(address);
         self.inner.exists(address)
     }
@@ -116,7 +124,7 @@ impl Backend for ReadProbe<'_> {
         self.read(address);
         self.inner.is_empty_storage(address)
     }
-    fn original_storage(&self, address: H160, index: H256) -> Option<H256> {
+    fn original_storage(&self, address: H160, index: H256) -> H256 {
         self.read(address);
         self.inner.original_storage(address, index)
     }
@@ -394,6 +402,7 @@ struct Outcome {
     limit: u64,
     used: u64,
     target_reads: usize,
+    target_exists_reads: usize,
     delegate_reads: usize,
     /// Every account the backend was asked about.
     read_accounts: BTreeSet<H160>,
@@ -430,14 +439,8 @@ fn execute(case: &Case, to: H160, prober_code: Vec<u8>, frame_gas: u64) -> Outco
     )
 }
 
-fn execute_with_precompiles(
-    case: &Case,
-    to: H160,
-    prober_code: Vec<u8>,
-    frame_gas: u64,
-    precompiles: &Subcaller,
-) -> Outcome {
-    let vicinity = MemoryVicinity {
+fn vicinity() -> MemoryVicinity {
+    MemoryVicinity {
         gas_price: U256::one(),
         effective_gas_price: U256::one(),
         origin: CALLER,
@@ -452,7 +455,17 @@ fn execute_with_precompiles(
         block_base_fee_per_gas: U256::zero(),
         blob_gas_price: None,
         blob_hashes: Vec::new(),
-    };
+    }
+}
+
+fn execute_with_precompiles(
+    case: &Case,
+    to: H160,
+    prober_code: Vec<u8>,
+    frame_gas: u64,
+    precompiles: &Subcaller,
+) -> Outcome {
+    let vicinity = vicinity();
     let account = |balance: u64, code: Vec<u8>| MemoryAccount {
         nonce: U256::one(),
         balance: U256::from(balance),
@@ -471,6 +484,7 @@ fn execute_with_precompiles(
     let backend = ReadProbe {
         inner: MemoryBackend::new(&vicinity, accounts),
         reads: RefCell::default(),
+        target_exists_reads: Cell::new(0),
     };
     let access_list_gas = ACCESS_LIST_ADDRESS_GAS
         * u64::try_from(case.access_list.len()).expect("a short access list");
@@ -494,11 +508,29 @@ fn execute_with_precompiles(
         limit,
         used,
         target_reads: backend.reads_of(TARGET),
+        target_exists_reads: backend.target_exists_reads.get(),
         delegate_reads: backend.reads_of(DELEGATE),
         read_accounts,
         target_is_cold: state.is_cold(TARGET),
         delegate_is_cold: state.is_cold(DELEGATE),
         target_balance: state.basic(TARGET).balance,
+    }
+}
+
+#[test]
+fn subcall_skips_existence_reads_only_when_new_account_pricing_is_irrelevant() {
+    for (config, value, reads) in [
+        (Config::frontier(), 0, 1),
+        (Config::frontier(), 1, 1),
+        (Config::prague(), 0, 0),
+        (Config::prague(), 1, 1),
+    ] {
+        let mut case = Case::new("new-account pricing", subcall(value, 0), 0).target_code(None);
+        case.config = config;
+        let result = run(&case, 100_000);
+
+        assert!(result.reason.is_succeed(), "{:?}", result.reason);
+        assert_eq!(result.target_exists_reads, reads);
     }
 }
 

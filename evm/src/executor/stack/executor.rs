@@ -1,6 +1,6 @@
 use crate::backend::Backend;
 use crate::core::utils::{U64_MAX, U256_ZERO};
-use crate::core::{ExitFatal, InterpreterHandler, Machine};
+use crate::core::{ExitFatal, InterpreterHandler, JumpDestCache, Machine};
 use crate::executor::stack::precompile::{
     PrecompileFailure, PrecompileHandle, PrecompileOutput, PrecompileSet,
 };
@@ -212,18 +212,18 @@ impl<'config> StackSubstateMetadata<'config> {
             .record_refund(other.gasometer.refunded_gas())?;
 
         // Merge warmed accounts and storages
-        if let (Some(mut other_accessed), Some(self_accessed)) =
+        if let (Some(other_accessed), Some(self_accessed)) =
             (other.accessed, self.accessed.as_mut())
         {
-            self_accessed
-                .accessed_addresses
-                .append(&mut other_accessed.accessed_addresses);
-            self_accessed
-                .accessed_storage
-                .append(&mut other_accessed.accessed_storage);
-            self_accessed
-                .authority
-                .append(&mut other_accessed.authority);
+            super::merge::union(
+                &mut self_accessed.accessed_addresses,
+                other_accessed.accessed_addresses,
+            );
+            super::merge::union(
+                &mut self_accessed.accessed_storage,
+                other_accessed.accessed_storage,
+            );
+            super::merge::overlay(&mut self_accessed.authority, other_accessed.authority);
         }
 
         Ok(())
@@ -324,6 +324,7 @@ impl<'config> StackSubstateMetadata<'config> {
 }
 
 #[auto_impl::auto_impl(& mut, Box)]
+/// Journaled execution state.
 pub trait StackState<'config>: Backend {
     fn metadata(&self) -> &StackSubstateMetadata<'config>;
     fn metadata_mut(&mut self) -> &mut StackSubstateMetadata<'config>;
@@ -423,6 +424,8 @@ pub struct StackExecutor<'config, 'precompiles, S, P> {
     config: &'config Config,
     state: S,
     precompile_set: &'precompiles P,
+    /// Shared by nested calls, including precompile subcalls, until the root execution ends.
+    jump_dests: JumpDestCache,
 }
 
 impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
@@ -448,6 +451,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             config,
             state,
             precompile_set,
+            jump_dests: JumpDestCache::new(),
         }
     }
 
@@ -459,6 +463,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         &mut self.state
     }
 
+    // Moving out generic state requires a destructor that is not const, even on Rust 1.100.
     #[allow(clippy::missing_const_for_fn)]
     pub fn into_state(self) -> S {
         self.state
@@ -492,7 +497,27 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
                 inner: MaybeBorrowed::Borrowed(runtime),
             });
         let (reason, _, _) = self.execute_with_call_stack(&mut call_stack);
+        self.jump_dests.clear();
         reason
+    }
+
+    /// Run a transaction or system-call root. A precompile can finish it directly,
+    /// including after nested EVM execution. Release its maps in either case.
+    fn finish_root<T>(
+        &mut self,
+        capture: Capture<(ExitReason, Vec<u8>), T>,
+        into_runtime: impl FnOnce(T) -> TaggedRuntime<'static>,
+    ) -> (ExitReason, Vec<u8>) {
+        let (reason, output) = match capture {
+            Capture::Exit(result) => result,
+            Capture::Trap(interrupt) => {
+                let mut stack = smallvec!(into_runtime(interrupt));
+                let (reason, _, output) = self.execute_with_call_stack(&mut stack);
+                (reason, output)
+            }
+        };
+        self.jump_dests.clear();
+        emit_exit!(reason, output)
     }
 
     /// Execute using Runtimes on the `call_stack` until it returns.
@@ -573,9 +598,10 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
                     inner_runtime.finish_call(reason, return_data)
                 }
             };
-            // Early exit if passing on the result caused an error
+            // A failed continuation halts the parent, not the executor. The next iteration
+            // closes that frame through the same cleanup and tracing path as any other exit.
             if let Err(e) = maybe_error {
-                return (e, None, Vec::new());
+                inner_runtime.exit(e);
             }
         }
     }
@@ -631,22 +657,15 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         self.warm_addresses_and_storage(caller, address, access_list);
 
-        match self.create_inner(
+        let capture = self.create_inner(
             caller,
             CreateScheme::Legacy { caller },
             value,
             init_code,
             Some(gas_limit),
             false,
-        ) {
-            Capture::Exit((s, v)) => emit_exit!(s, v),
-            Capture::Trap(rt) => {
-                let mut cs: SmallVec<[TaggedRuntime<'_>; DEFAULT_CALL_STACK_CAPACITY]> =
-                    smallvec!(rt.0);
-                let (s, _, v) = self.execute_with_call_stack(&mut cs);
-                emit_exit!(s, v)
-            }
-        }
+        );
+        self.finish_root(capture, |interrupt| interrupt.0)
     }
 
     /// Same as `CREATE` but uses a specified address for created smart contract.
@@ -676,22 +695,15 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         self.warm_addresses_and_storage(caller, address, access_list);
 
-        match self.create_inner(
+        let capture = self.create_inner(
             caller,
             CreateScheme::Fixed(address),
             value,
             init_code,
             Some(gas_limit),
             false,
-        ) {
-            Capture::Exit((s, v)) => emit_exit!(s, v),
-            Capture::Trap(rt) => {
-                let mut cs: SmallVec<[TaggedRuntime<'_>; DEFAULT_CALL_STACK_CAPACITY]> =
-                    smallvec!(rt.0);
-                let (s, _, v) = self.execute_with_call_stack(&mut cs);
-                emit_exit!(s, v)
-            }
-        }
+        );
+        self.finish_root(capture, |interrupt| interrupt.0)
     }
 
     /// Execute a `CREATE2` transaction.
@@ -734,7 +746,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         self.warm_addresses_and_storage(caller, address, access_list);
 
-        match self.create_inner(
+        let capture = self.create_inner(
             caller,
             CreateScheme::Create2 {
                 caller,
@@ -745,15 +757,8 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             init_code,
             Some(gas_limit),
             false,
-        ) {
-            Capture::Exit((s, v)) => emit_exit!(s, v),
-            Capture::Trap(rt) => {
-                let mut cs: SmallVec<[TaggedRuntime<'_>; DEFAULT_CALL_STACK_CAPACITY]> =
-                    smallvec!(rt.0);
-                let (s, _, v) = self.execute_with_call_stack(&mut cs);
-                emit_exit!(s, v)
-            }
-        }
+        );
+        self.finish_root(capture, |interrupt| interrupt.0)
     }
 
     /// Execute a `CALL` transaction with a given parameters
@@ -808,7 +813,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             apparent_value: value,
         };
 
-        match self.call_inner(
+        let capture = self.call_inner(
             address,
             Some(Transfer {
                 source: caller,
@@ -821,15 +826,8 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             false,
             false,
             context,
-        ) {
-            Capture::Exit((s, v)) => emit_exit!(s, v),
-            Capture::Trap(rt) => {
-                let mut cs: SmallVec<[TaggedRuntime<'_>; DEFAULT_CALL_STACK_CAPACITY]> =
-                    smallvec!(rt.0);
-                let (s, _, v) = self.execute_with_call_stack(&mut cs);
-                emit_exit!(s, v)
-            }
-        }
+        );
+        self.finish_root(capture, |interrupt| interrupt.0)
     }
 
     /// Execute a system-level call as defined by EIP-4788, EIP-2935, EIP-7002, EIP-7251,
@@ -861,19 +859,16 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             apparent_value: U256::zero(),
         };
 
-        match self.call_inner(address, None, data, None, false, false, false, context) {
-            Capture::Exit((s, v)) => emit_exit!(s, v),
-            Capture::Trap(rt) => {
-                let mut cs: SmallVec<[TaggedRuntime<'_>; DEFAULT_CALL_STACK_CAPACITY]> =
-                    smallvec!(rt.0);
-                let (s, _, v) = self.execute_with_call_stack(&mut cs);
-                emit_exit!(s, v)
-            }
-        }
+        let capture = self.call_inner(address, None, data, None, false, false, false, context);
+        self.finish_root(capture, |interrupt| interrupt.0)
     }
 
-    /// Get used gas for the current executor, given the price.
+    /// Returns the transaction's used gas, or a candidate limit when [`Config::estimate`] is set.
     pub fn used_gas(&self) -> u64 {
+        if self.config.estimate {
+            return self.candidate_gas_limit();
+        }
+
         // Avoid uncontrolled `u64` casting
         let refunded_gas =
             u64::try_from(self.state.metadata().gasometer.refunded_gas()).unwrap_or_default();
@@ -893,7 +888,22 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         }
     }
 
+    /// An initial limit for the caller to verify by replay. Refunds cannot fund execution.
+    fn candidate_gas_limit(&self) -> u64 {
+        let gasometer = &self.state.metadata().gasometer;
+        let total = gasometer.total_used_gas();
+        let base = if self.config.has_floor_gas {
+            total.max(gasometer.floor_gas())
+        } else {
+            total
+        };
+        let padded = base.saturating_add(self.config.call_stipend);
+        // floor(padded * 64 / 63), without overflowing the intermediate product.
+        min(padded.saturating_add(padded / 63), gasometer.gas_limit())
+    }
+
     /// Get fee needed for the current executor, given the price.
+    /// Multiplies [`Self::used_gas`] by the price; in estimate mode this is a quote, not a bill.
     pub fn fee(&self, price: U256) -> U256 {
         let used_gas = self.used_gas();
         U256::from(used_gas).saturating_mul(price)
@@ -1033,7 +1043,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             // 4. Add authority to accessed_addresses (as defined in EIP-2929)
             warm_authority.push(authority.authority);
             // 5. Verify the code of authority is either empty or already delegated.
-            let authority_code = state.code(authority.authority);
+            let authority_code = state.code_rc(authority.authority);
             if !authority_code.is_empty() && !Authorization::is_delegated(&authority_code) {
                 continue;
             }
@@ -1084,8 +1094,6 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
     ///
     /// The callee is offered the requested gas, capped at what the caller may forward: all of
     /// its remaining gas, or 63/64 of it from EIP-150 on (Yellow Paper `L(n) = n - floor(n / 64)`).
-    /// In estimate mode the sixty-fourth the caller keeps is charged to it first, so the gas
-    /// used is a sufficient gas limit for execution.
     fn calc_gas_limit_and_record(
         &mut self,
         target_gas: Option<u64>,
@@ -1093,12 +1101,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
     ) -> Result<u64, ExitError> {
         let initial_after_gas = self.state.metadata().gasometer.gas();
         let after_gas = if take_l64 && self.config.call_l64_after_gas {
-            let capped = l64(initial_after_gas);
-            if self.config.estimate {
-                let diff = initial_after_gas - capped;
-                self.state.metadata_mut().gasometer.record_cost(diff)?;
-            }
-            capped
+            l64(initial_after_gas)
         } else {
             initial_after_gas
         };
@@ -1240,17 +1243,24 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             gas_limit = gas_limit.saturating_add(self.config.call_stipend);
         }
 
-        // EIP-7702 resolves an authority's delegation indicator to the target account's code.
-        // Resolution stops after this one pointer: if the target code is another indicator, those
-        // bytes are returned as code rather than followed again, which also terminates cycles.
-        let code = self.authority_code(code_address);
-        // The first resolved target becomes warm for subsequent accesses.
-        if let Some(target_address) = self.get_authority_target(code_address) {
+        // EIP-7702: an account with a delegation designation runs the code of its target,
+        // read as is, so a designation there is not followed and a delegation loop ends.
+        let delegate = self.get_authority_target(code_address);
+        // Warm Delegated address after access
+        if let Some(target_address) = delegate {
             self.warm_target((target_address, None));
         }
+        let code = self.state.code_rc(delegate.unwrap_or(code_address));
 
         self.enter_substate(gas_limit, is_static);
-        self.state.touch(context.address);
+        // The entered frame inherits static mode from its caller.
+        let frame_is_static = self.state.metadata().is_static();
+        // Custom pre-EIP-161 static calls must preserve absence in the journal itself:
+        // a temporary empty entry would also suppress a later CALL's new-account fee.
+        let preserve_absence = self.config.empty_considered_exists && frame_is_static;
+        if !preserve_absence || self.state.exists(context.address) {
+            self.state.touch(context.address);
+        }
 
         if let Some(depth) = self.state.metadata().depth
             && depth > self.config.call_stack_limit
@@ -1261,7 +1271,19 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         // Transfer funds if needed
         if let Some(transfer) = transfer {
-            match self.state.transfer(transfer) {
+            let result = if preserve_absence && transfer.value == U256_ZERO {
+                // Keep touches of existing accounts, but do not let a zero transfer
+                // materialize either endpoint. CALL pricing is unchanged.
+                for address in [transfer.source, transfer.target] {
+                    if address != context.address && self.state.exists(address) {
+                        self.state.touch(address);
+                    }
+                }
+                Ok(())
+            } else {
+                self.state.transfer(transfer)
+            };
+            match result {
                 Ok(()) => (),
                 Err(e) => {
                     let _ = self.exit_substate(&StackExitKind::Reverted);
@@ -1270,18 +1292,22 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             }
         }
 
-        // At this point, the state has been modified in enter_substate to
-        // reflect both the is_static parameter of this call and the is_static
-        // of the caller context.
-        let precompile_is_static = self.state.metadata().is_static();
-        if let Some(result) = self.precompile_set.execute(&mut StackExecutorHandle {
+        let precompiles = self.precompile_set;
+        let mut handle = StackExecutorHandle {
             executor: self,
             code_address,
             input: &input,
             gas_limit: Some(gas_limit),
             context: &context,
-            is_static: precompile_is_static,
-        }) {
+            is_static: frame_is_static,
+            subcall_fatal: None,
+        };
+        let result = precompiles.execute(&mut handle);
+        // Even a precompile that ignores its subcall's result cannot mask a fatal exit.
+        let result = handle.subcall_fatal.map_or(result, |exit_status| {
+            Some(Err(PrecompileFailure::Fatal { exit_status }))
+        });
+        if let Some(result) = result {
             // A precompile cannot turn a failed gas charge into success or a revert.
             let result = match (result, self.state.metadata().gasometer.check()) {
                 (Ok(_) | Err(PrecompileFailure::Revert { .. }), Err(exit_status)) => {
@@ -1316,13 +1342,14 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             };
         }
 
-        let runtime = Runtime::new(
-            Rc::new(code),
+        let machine = Machine::with_cached_code(
+            code,
             Rc::new(input),
-            context,
             self.config.stack_limit,
             self.config.memory_limit,
+            &mut self.jump_dests,
         );
+        let runtime = Runtime::with_machine(machine, context);
 
         Capture::Trap(StackExecutorCallInterrupt(TaggedRuntime {
             kind: RuntimeKind::Call(code_address),
@@ -1348,7 +1375,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         match reason {
             ExitReason::Succeed(s) => {
-                let out = return_data;
+                let mut out = return_data;
                 let address = created_address;
                 // As of EIP-3541 code starting with 0xef cannot be deployed
                 if let Err(e) = check_first_byte_eof_magic(self.config, &out) {
@@ -1365,11 +1392,18 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
                     return (ExitError::CreateContractLimit.into(), None, Vec::new());
                 }
 
-                match self
-                    .state
-                    .metadata_mut()
-                    .gasometer
-                    .record_deposit(out.len())
+                // EELS Frontier keeps initcode effects and gas when code deposit cannot be
+                // paid. Price without charging so this case does not fail the gasometer.
+                let mut deposit_cost = gasometer::code_deposit_cost(out.len());
+                if !self.config.create_fails_on_code_deposit_oog
+                    && !deposit_cost.as_ref().is_ok_and(|&cost| cost <= self.gas())
+                {
+                    out.clear();
+                    deposit_cost = Ok(0);
+                }
+
+                match deposit_cost
+                    .and_then(|cost| self.state.metadata_mut().gasometer.record_cost(cost))
                 {
                     Ok(()) => {
                         let exit_result = self.exit_substate(&StackExitKind::Succeeded);
@@ -1384,6 +1418,8 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
                         (ExitReason::Succeed(s), Some(address), Vec::new())
                     }
                     Err(e) => {
+                        // Pricing overflow must fail the frame just like an unaffordable charge.
+                        self.state.metadata_mut().gasometer.fail();
                         let _ = self.exit_substate(&StackExitKind::Failed);
                         (ExitReason::Error(e), None, Vec::new())
                     }
@@ -1538,18 +1574,24 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> Handler
         self.state.basic(address).balance
     }
 
-    /// Returns the account's stored code size.
+    /// Fetch the code size of an address.
+    /// The code is fetched to measure it; a backend that shares its code hands it over
+    /// without a copy.
     ///
-    /// EIP-7702 `EXTCODESIZE` observes the 23-byte delegation indicator itself, not its target.
+    /// According to EIP-7702, the code size of a delegated address is the size of its
+    /// delegation designation (23 bytes), not of the delegated code.
+    /// <https://eips.ethereum.org/EIPS/eip-7702#delegation-designation>
     fn code_size(&mut self, address: H160) -> U256 {
-        let target_code = self.code(address);
-        U256::from(target_code.len())
+        U256::from(self.state.code_rc(address).len())
     }
 
-    /// Returns the account's stored code hash without fetching the code; zero for a
-    /// non-existent or empty account (EIP-1052).
+    /// Return the account's own code hash for `EXTCODEHASH`.
     ///
-    /// EIP-7702 `EXTCODEHASH` hashes the delegation indicator itself, not its target code.
+    /// EIP-1052 distinguishes an absent or EIP-161-empty account (zero) from a non-empty
+    /// account with no code (Keccak-256 of empty input). For an existing account, the
+    /// executor asks the state for the hash; a backend may return it directly or compute it
+    /// from the code. For EIP-7702, this hashes the designation, not the delegate's code.
+    /// <https://eips.ethereum.org/EIPS/eip-7702#delegation-designation>
     fn code_hash(&mut self, address: H160) -> H256 {
         if !self.exists(address) {
             return H256::default();
@@ -1573,9 +1615,7 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> Handler
     }
 
     fn original_storage(&self, address: H160, index: H256) -> H256 {
-        self.state
-            .original_storage(address, index)
-            .unwrap_or_default()
+        self.state.original_storage(address, index)
     }
 
     /// Check is account exists on backend side
@@ -1812,30 +1852,6 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> Handler
         }
     }
 
-    /// Returns the code executed for an account, resolving one EIP-7702 delegation indicator.
-    ///
-    /// A regular account returns its own code. For a delegated authority, the call context and
-    /// storage address remain the authority, while the code is loaded from the indicated target.
-    /// Resolution stops after one pointer, so a target that is itself delegated returns its
-    /// indicator bytes instead of forming a delegation chain or loop. A precompile target has no
-    /// account code and therefore resolves to empty code rather than invoking the precompile.
-    ///
-    /// The authority-to-target mapping is cached in the access metadata. The call-cost path uses
-    /// that mapping to charge and update the target's EIP-2929 warm/cold status separately from the
-    /// authority's.
-    ///
-    /// See [EIP-7702 delegation indicators](https://eips.ethereum.org/EIPS/eip-7702#delegation-indicator).
-    fn authority_code(&mut self, authority: H160) -> Vec<u8> {
-        if !self.config.has_authorization_list {
-            return self.code(authority);
-        }
-        // Check if it is a loop for Delegated designation
-        self.get_authority_target(authority).map_or_else(
-            || self.code(authority),
-            |target_address| self.code(target_address),
-        )
-    }
-
     // Warm target according to EIP-2929
     // It warm up the target address or storage value by key. If in the target tuple
     // the storage is `None` then it's warming up the address.
@@ -1854,6 +1870,7 @@ struct StackExecutorHandle<'inner, 'config, 'precompiles, S, P> {
     gas_limit: Option<u64>,
     context: &'inner Context,
     is_static: bool,
+    subcall_fatal: Option<ExitFatal>,
 }
 
 impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
@@ -1876,6 +1893,9 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
         is_static: bool,
         context: &Context,
     ) -> (ExitReason, Vec<u8>) {
+        if let Some(fatal) = &self.subcall_fatal {
+            return (ExitReason::Fatal(fatal.clone()), Vec::new());
+        }
         let value = transfer
             .as_ref()
             .map_or(U256_ZERO, |transfer| transfer.value);
@@ -1910,7 +1930,8 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
             gas: gas_limit.map_or(U256_ZERO, U256::from),
             target_is_cold,
             delegated_designator_is_cold,
-            target_exists: self.executor.exists(code_address),
+            new_account_charged: gasometer::call_checks_account(value, self.executor.config)
+                && !self.executor.exists(code_address),
         };
         if let Err(error) = self
             .executor
@@ -1932,7 +1953,7 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
         });
 
         // Perform the subcall
-        match Handler::call(
+        let result = match Handler::call(
             self.executor,
             code_address,
             transfer,
@@ -1954,7 +1975,12 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
                     self.executor.execute_with_call_stack(&mut call_stack);
                 emit_exit!(reason, return_data)
             }
+        };
+        if let ExitReason::Fatal(fatal) = &result.0 {
+            self.executor.state.metadata_mut().gasometer.fail();
+            self.subcall_fatal = Some(fatal.clone());
         }
+        result
     }
 
     /// Record cost to the Runtime gasometer.
@@ -1973,6 +1999,10 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
         proof_size: Option<u64>,
         storage_growth: Option<u64>,
     ) -> Result<(), ExitError> {
+        // The same stop signal as in `log`; the fatal reason replaces it.
+        if self.subcall_fatal.is_some() {
+            return Err(ExitError::OutOfGas);
+        }
         self.executor
             .state
             .record_external_cost(ref_time, proof_size, storage_growth)
@@ -1980,6 +2010,9 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
 
     /// Refund Substrate specific cost.
     fn refund_external_cost(&mut self, ref_time: Option<u64>, proof_size: Option<u64>) {
+        if self.subcall_fatal.is_some() {
+            return;
+        }
         self.executor
             .state
             .refund_external_cost(ref_time, proof_size);
@@ -1992,6 +2025,12 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> PrecompileHandle
 
     /// Record a log.
     fn log(&mut self, address: H160, topics: Vec<H256>, data: Vec<u8>) -> Result<(), ExitError> {
+        // After a fatal subcall this error only tells the precompile to stop: the executor
+        // replaces whatever it returns with the fatal reason. `ExitError` has no fatal
+        // variant, so this matches what the failed gasometer returns from `record_cost`.
+        if self.subcall_fatal.is_some() {
+            return Err(ExitError::OutOfGas);
+        }
         Handler::log(self.executor, address, topics, data)
     }
 
