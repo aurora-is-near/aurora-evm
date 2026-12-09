@@ -1,4 +1,17 @@
-//! Allows to listen to runtime events.
+//! Executor events for transaction attempts, calls and creations.
+//!
+//! `Transact*` describes the outer transaction, including its intrinsic gas. `Call` and
+//! `Create` describe attempts: their `target_gas` is the request, **not** the amount the
+//! child receives. [`Event::FrameGasSettled`] reports the frame's actual limit and unused
+//! gas before [`Event::Exit`]. The root frame's limit excludes intrinsic gas.
+//!
+//! A CALL rejected for depth or insufficient balance already has a gas limit: settlement
+//! reports it entirely unused. CREATE checks depth, balance and the creator's nonce before
+//! assigning gas, so rejection at those checks emits no settlement. A later CREATE collision
+//! consumes the assigned gas even though initcode never runs.
+//! `PrecompileSubcall` announces a request and does not open an additional child frame.
+//! Low-level callers who enter and exit a substate manually see settlement on exit,
+//! without the higher-level `Call`/`Create` and `Exit` events.
 
 use crate::runtime::{CreateScheme, ExitReason, Transfer};
 use crate::Context;
@@ -36,6 +49,17 @@ pub enum Event<'a> {
     CreateOutput {
         address: H160,
         code: &'a [u8],
+    },
+    /// Gas allocated to and left by the settling frame, before restoring its caller.
+    /// The difference is frame gas consumed, including nested work, before refund caps
+    /// and transaction floors. A reverted frame can return unused gas; a discarded one
+    /// cannot, even if its meter still had gas (e.g. an invalid opcode).
+    FrameGasSettled {
+        /// Actual allocation after the applicable 63/64 limit and value stipend.
+        gas_limit: u64,
+        /// Unused gas eligible to be credited to the parent. Zero if the allocation
+        /// was lost during setup (e.g. a CREATE collision) or the frame was discarded.
+        gas_left: u64,
     },
     Exit {
         reason: &'a ExitReason,

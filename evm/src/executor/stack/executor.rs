@@ -473,6 +473,14 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
     /// # Errors
     /// Return `ExitError`
     pub fn exit_substate(&mut self, kind: &StackExitKind) -> Result<(), ExitError> {
+        // The child's meter is no longer available once the parent is restored.
+        event!(FrameGasSettled {
+            gas_limit: self.state.metadata().gasometer.gas_limit(),
+            gas_left: match kind {
+                StackExitKind::Failed => 0,
+                StackExitKind::Succeeded | StackExitKind::Reverted => self.gas(),
+            },
+        });
         match kind {
             StackExitKind::Succeeded => self.state.exit_commit(),
             StackExitKind::Reverted => self.state.exit_revert(),
@@ -1151,12 +1159,22 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         let gas_limit = try_or_fail!(self.calc_gas_limit_and_record(target_gas, take_l64));
 
-        // Check nonce and increment it for caller
-        try_or_fail!(self.state.inc_nonce(caller));
+        // Setup failures consume the allocation before a child substate exists.
+        let failed_setup = |error: ExitError| {
+            event!(FrameGasSettled {
+                gas_limit,
+                gas_left: 0,
+            });
+            Capture::Exit((error.into(), Vec::new()))
+        };
+        // Increment the caller's nonce even if creation subsequently collides.
+        if let Err(error) = self.state.inc_nonce(caller) {
+            return failed_setup(error);
+        }
 
-        // Check create collision: EIP-7610
+        // Check for a creation collision (EIP-7610) before entering the child.
         if self.is_create_collision(address) {
-            return Capture::Exit((ExitError::CreateCollision.into(), Vec::new()));
+            return failed_setup(ExitError::CreateCollision);
         }
 
         // Enter to execution substate
