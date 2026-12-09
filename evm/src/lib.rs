@@ -10,7 +10,7 @@ extern crate alloc;
 pub mod prelude {
     pub use alloc::{
         boxed::Box,
-        collections::{btree_map::Entry, BTreeMap, BTreeSet},
+        collections::{BTreeMap, BTreeSet, btree_map::Entry},
         rc::Rc,
         vec::Vec,
     };
@@ -21,7 +21,7 @@ pub mod prelude {
 
     pub use std::{
         cell::RefCell,
-        collections::{btree_map::Entry, BTreeMap, BTreeSet},
+        collections::{BTreeMap, BTreeSet, btree_map::Entry},
         rc::Rc,
         vec::Vec,
     };

@@ -278,7 +278,7 @@ fn maximum_initcode_size_is_valid_at_the_exact_gas_boundary() {
 #[cfg(feature = "tracing")]
 #[test]
 fn initcode_is_charged_in_the_creation_opcode_event() {
-    use aurora_evm::gasometer::tracing::{using, Event, EventListener};
+    use aurora_evm::gasometer::tracing::{Event, EventListener, using};
 
     #[derive(Default)]
     struct Costs {

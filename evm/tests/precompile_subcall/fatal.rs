@@ -1,11 +1,11 @@
 use super::{
-    push_call, vicinity, Backend, Config, Context, ExitError, ExitReason, ExitSucceed,
-    MemoryAccount, MemoryBackend, MemoryStackState, Opcode, PrecompileFailure, PrecompileHandle,
-    PrecompileOutput, PrecompileResult, PrecompileSet, StackExecutor, StackState,
-    StackSubstateMetadata, CALLER, DELEGATE, H160, H256, PROBER, SUBCALLER, TARGET, U256,
+    Backend, CALLER, Config, Context, DELEGATE, ExitError, ExitReason, ExitSucceed, H160, H256,
+    MemoryAccount, MemoryBackend, MemoryStackState, Opcode, PROBER, PrecompileFailure,
+    PrecompileHandle, PrecompileOutput, PrecompileResult, PrecompileSet, SUBCALLER, StackExecutor,
+    StackState, StackSubstateMetadata, TARGET, U256, push_call, vicinity,
 };
-use aurora_evm::backend::Apply;
 use aurora_evm::ExitFatal;
+use aurora_evm::backend::Apply;
 use std::collections::BTreeMap;
 
 const GAS_LIMIT: u64 = 300_000;
@@ -195,7 +195,7 @@ fn borrowed_runtime_stays_halted_without_discarding_its_callers_substate() {
 #[cfg(feature = "tracing")]
 #[test]
 fn fatal_closes_each_open_call_or_creation_once() {
-    use aurora_evm::tracing::{using, Event, EventListener};
+    use aurora_evm::tracing::{Event, EventListener, using};
 
     #[derive(Default)]
     struct Frames(Vec<&'static str>);

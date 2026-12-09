@@ -1,5 +1,5 @@
-use crate::backend::{code_hash_of, Apply, ApplyCode, Backend, Basic, Log, KECCAK_EMPTY};
-use crate::core::utils::{U256_ONE, U256_ZERO, U64_MAX};
+use crate::backend::{Apply, ApplyCode, Backend, Basic, KECCAK_EMPTY, Log, code_hash_of};
+use crate::core::utils::{U64_MAX, U256_ONE, U256_ZERO};
 use crate::executor::stack::executor::{
     Accessed, Authorization, StackState, StackSubstateMetadata,
 };
@@ -225,8 +225,8 @@ impl<'config> MemoryStackSubstate<'config> {
         self,
         backend: &B,
     ) -> (
-        impl IntoIterator<Item = Apply<impl IntoIterator<Item = (H256, H256)>>>,
-        impl IntoIterator<Item = Log>,
+        impl IntoIterator<Item = Apply<impl IntoIterator<Item = (H256, H256)> + use<B>>> + use<B>,
+        impl IntoIterator<Item = Log> + use<B>,
     ) {
         assert!(self.parent.is_none());
 
@@ -401,18 +401,17 @@ impl<'config> MemoryStackSubstate<'config> {
             .map_or(&JournalCode::NotSet, |account| &account.code)
     }
 
-    /// Get known empty status of the account from the current accounts state.
-    /// If it's `None` just take a look.
+    /// Get a known storage value from the current substate or its parents.
     #[must_use]
     pub fn known_storage(&self, address: H160, key: H256) -> Option<H256> {
         if let Some(value) = self.storages.get(&(address, key)) {
             return Some(*value);
         }
 
-        if let Some(account) = self.accounts.get(&address) {
-            if account.reset {
-                return Some(H256::default());
-            }
+        if let Some(account) = self.accounts.get(&address)
+            && account.reset
+        {
+            return Some(H256::default());
         }
 
         if let Some(parent) = self.parent.as_ref() {
@@ -425,10 +424,10 @@ impl<'config> MemoryStackSubstate<'config> {
     /// A journaled reset makes every slot originally zero; otherwise consult the backend.
     #[must_use]
     pub fn known_original_storage(&self, address: H160) -> Option<H256> {
-        if let Some(account) = self.accounts.get(&address) {
-            if account.reset {
-                return Some(H256::default());
-            }
+        if let Some(account) = self.accounts.get(&address)
+            && account.reset
+        {
+            return Some(H256::default());
         }
 
         if let Some(parent) = self.parent.as_ref() {
@@ -917,8 +916,8 @@ impl<'backend, 'config, B: Backend> MemoryStackState<'backend, 'config, B> {
     pub fn deconstruct(
         self,
     ) -> (
-        impl IntoIterator<Item = Apply<impl IntoIterator<Item = (H256, H256)>>>,
-        impl IntoIterator<Item = Log>,
+        impl IntoIterator<Item = Apply<impl IntoIterator<Item = (H256, H256)> + use<B>>> + use<B>,
+        impl IntoIterator<Item = Log> + use<B>,
     ) {
         self.substate.deconstruct(self.backend)
     }
@@ -937,13 +936,13 @@ impl<'backend, 'config, B: Backend> MemoryStackState<'backend, 'config, B> {
 #[cfg(test)]
 mod tests {
     use super::{CodeWithLazyHash, JournalCode, MemoryStackState, MemoryStackSubstate};
-    use crate::backend::{
-        code_hash_of, Apply, Backend, MemoryAccount, MemoryBackend, MemoryVicinity, KECCAK_EMPTY,
-    };
-    use crate::executor::stack::executor::StackSubstateMetadata;
-    use crate::executor::stack::StackState;
-    use crate::prelude::*;
     use crate::Config;
+    use crate::backend::{
+        Apply, Backend, KECCAK_EMPTY, MemoryAccount, MemoryBackend, MemoryVicinity, code_hash_of,
+    };
+    use crate::executor::stack::StackState;
+    use crate::executor::stack::executor::StackSubstateMetadata;
+    use crate::prelude::*;
     use primitive_types::{H160, H256, U256};
 
     // Inspect this frame's own entry: a fallback to the parent would mask a missing child entry.
@@ -1738,11 +1737,13 @@ mod tests {
         stack_state.deposit(contract, U256::one());
         stack_state.deposit(absent, U256::one());
 
-        assert!(stack_state
-            .substate
-            .accounts
-            .values()
-            .all(|account| matches!(account.code, JournalCode::NotSet)));
+        assert!(
+            stack_state
+                .substate
+                .accounts
+                .values()
+                .all(|account| matches!(account.code, JournalCode::NotSet))
+        );
         assert_eq!(stack_state.code_hash(contract), code_hash_of(&code));
         assert!(stack_state.has_code(contract));
         assert_eq!(stack_state.code_hash(absent), KECCAK_EMPTY);

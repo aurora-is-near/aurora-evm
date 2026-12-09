@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use aurora_evm::backend::{MemoryAccount, MemoryBackend, MemoryVicinity};
 use aurora_evm::executor::stack::{MemoryStackState, StackExecutor, StackSubstateMetadata};
-use aurora_evm::gasometer::{call_transaction_cost, GasCost, Gasometer};
+use aurora_evm::gasometer::{GasCost, Gasometer, call_transaction_cost};
 use aurora_evm::{Config, ExitError, ExitReason, Opcode};
 use primitive_types::{H160, H256, U256};
 

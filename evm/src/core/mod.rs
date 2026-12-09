@@ -30,7 +30,7 @@ use crate::utils::U256_ZERO;
 use code_analysis::AnalyzedCode;
 pub(crate) use code_analysis::JumpDestCache;
 use core::ops::Range;
-use eval::{eval, Control};
+use eval::{Control, eval};
 use prelude::*;
 use primitive_types::{H160, U256};
 use utils::USIZE_MAX;

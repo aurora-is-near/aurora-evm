@@ -1,8 +1,8 @@
 //! Gasometer listener semantics, independent of the executor's frame events.
 #![cfg(feature = "tracing")]
 
-use aurora_evm::gasometer::tracing::{using, Event, EventListener};
-use aurora_evm::gasometer::{call_transaction_cost, GasCost, Gasometer, MemoryCost, Snapshot};
+use aurora_evm::gasometer::tracing::{Event, EventListener, using};
+use aurora_evm::gasometer::{GasCost, Gasometer, MemoryCost, Snapshot, call_transaction_cost};
 use aurora_evm::{Config, ExitError};
 
 #[derive(Debug, PartialEq, Eq)]

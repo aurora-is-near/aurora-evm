@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use aurora_evm::Config;
 use aurora_evm::backend::{ApplyBackend, Backend, MemoryAccount, MemoryBackend, MemoryVicinity};
 use aurora_evm::executor::stack::{
     MemoryStackState, StackExecutor, StackState, StackSubstateMetadata,
 };
-use aurora_evm::Config;
 use primitive_types::{H160, H256, U256};
 
 const ADDRESS: H160 = H160([0xaa; 20]);

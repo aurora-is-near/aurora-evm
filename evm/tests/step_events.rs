@@ -8,7 +8,7 @@ use aurora_evm::backend::{MemoryAccount, MemoryBackend, MemoryVicinity};
 use aurora_evm::executor::stack::{
     MemoryStackState, PrecompileFailure, PrecompileFn, StackExecutor, StackSubstateMetadata,
 };
-use aurora_evm::runtime::tracing::{using, Event, EventListener};
+use aurora_evm::runtime::tracing::{Event, EventListener, using};
 use aurora_evm::{
     Capture, Config, Context, ExitError, ExitFatal, ExitReason, ExitSucceed, Opcode, Runtime,
 };

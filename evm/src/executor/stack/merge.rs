@@ -33,7 +33,7 @@ pub(super) fn union<K: Ord>(parent: &mut BTreeSet<K>, mut child: BTreeSet<K>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{union, BTreeSet};
+    use super::{BTreeSet, union};
 
     #[test]
     fn union_preserves_parent_and_child_keys_for_all_size_ratios() {

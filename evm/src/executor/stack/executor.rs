@@ -1,5 +1,5 @@
 use crate::backend::Backend;
-use crate::core::utils::{U256_ZERO, U64_MAX};
+use crate::core::utils::{U64_MAX, U256_ZERO};
 use crate::core::{ExitFatal, InterpreterHandler, JumpDestCache, Machine};
 use crate::executor::stack::precompile::{
     PrecompileFailure, PrecompileHandle, PrecompileOutput, PrecompileSet,
@@ -16,7 +16,7 @@ use crate::{
 use core::{cmp::min, convert::Infallible};
 use primitive_types::{H160, H256, U256};
 use sha3::{Digest, Keccak256};
-use smallvec::{smallvec, SmallVec};
+use smallvec::{SmallVec, smallvec};
 
 macro_rules! emit_exit {
     ($reason:expr) => {{
@@ -58,12 +58,21 @@ pub enum StackExitKind {
     Failed,
 }
 
-/// `Authorization` contains already prepared data for EIP-7702.
-/// - `authority`is `ecrecovered` authority address.
-/// - `address` is delegation destination address.
-/// - `nonce` is the `nonce` value which `authority.nonce` should be equal.
-/// - `is_valid` is the flag that indicates the validity of the authorization. It is used to
-///   charge gas for each authorization item, but if it's invalid exclude from EVM `authority_list` flow.
+/// Executor-ready representation of one EIP-7702 authorization entry.
+///
+/// The transaction layer creates exactly one value for every signed authorization, including an
+/// invalid one, because intrinsic gas is charged for every list entry:
+///
+/// - `authority` is the address recovered by EIP-7702 step 3 when `is_valid` is true; the executor
+///   does not read it for an invalid entry;
+/// - `address` is the signed delegation target;
+/// - `nonce` is the account nonce to which the authorization is bound;
+/// - `is_valid` records whether the transaction layer completed steps 1 and 3 successfully.
+///
+/// [`StackExecutor`] skips entries with `is_valid == false`. For the remaining entries it applies
+/// step 2 and the state-dependent steps 4–9 in list order.
+///
+/// See [EIP-7702 authorization processing](https://eips.ethereum.org/EIPS/eip-7702#behavior).
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "with-serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Authorization {
@@ -643,11 +652,11 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             address,
         });
 
-        if let Some(limit) = self.config.max_initcode_size {
-            if init_code.len() > limit {
-                self.state.metadata_mut().gasometer.fail();
-                return emit_exit!(ExitError::CreateContractLimit.into(), Vec::new());
-            }
+        if let Some(limit) = self.config.max_initcode_size
+            && init_code.len() > limit
+        {
+            self.state.metadata_mut().gasometer.fail();
+            return emit_exit!(ExitError::CreateContractLimit.into(), Vec::new());
         }
 
         if let Err(e) = self.record_create_transaction_cost(&init_code, &access_list) {
@@ -716,11 +725,11 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         gas_limit: u64,
         access_list: Vec<(H160, Vec<H256>)>, // See EIP-2930
     ) -> (ExitReason, Vec<u8>) {
-        if let Some(limit) = self.config.max_initcode_size {
-            if init_code.len() > limit {
-                self.state.metadata_mut().gasometer.fail();
-                return emit_exit!(ExitError::CreateContractLimit.into(), Vec::new());
-            }
+        if let Some(limit) = self.config.max_initcode_size
+            && init_code.len() > limit
+        {
+            self.state.metadata_mut().gasometer.fail();
+            return emit_exit!(ExitError::CreateContractLimit.into(), Vec::new());
         }
 
         let code_hash =
@@ -801,8 +810,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         }
 
         self.warm_addresses_and_storage(caller, address, access_list);
-        // EIP-7702. authorized accounts
-        // NOTE: it must be after `inc_nonce`
+        // EIP-7702 processes authorizations after incrementing the transaction sender's nonce.
         if let Err(e) = self.authorized_accounts(authorization_list) {
             return (e.into(), Vec::new());
         }
@@ -1000,24 +1008,23 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
     /// Authorized accounts behavior.
     ///
-    /// According to `EIP-7702` behavior section should be several steps of verifications.
-    /// Current function includes steps 2.4-9 from the spec:
+    /// Applies EIP-7702 step 2 and steps 4–9 to prepared authorizations:
     /// 2. Verify the `nonce` is less than `2**64 - 1`.
     /// 4. Add `authority` to `accessed_addresses`
     /// 5. Verify the code of `authority` is either empty or already delegated.
     /// 6. Verify the `nonce` of `authority` is equal to `nonce` (of address).
-    /// 7. Add `PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST` gas to the global refund counter if authority exists in the trie.
+    /// 7. Add `PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST` gas to the global refund counter if authority is not empty.
     /// 8. Set the code of `authority` to be `0xef0100 || address`. This is a delegation designation.
     /// 9. Increase the `nonce` of `authority` by one.
     ///
-    /// It means, that steps 1,3 of spec must be passed before calling this function:
+    /// Steps 1 and 3 must be applied before calling this function:
     /// 1. Verify the chain id is either 0 or the chain’s current ID.
     /// 3. `authority = ecrecover(...)`
     ///
     /// See: [EIP-7702](https://eips.ethereum.org/EIPS/eip-7702#behavior)
     ///
-    /// ## Errors
-    /// Return error if nonce increment return error.
+    /// # Errors
+    /// Returns an error if an authority nonce or the refund counter cannot be updated.
     fn authorized_accounts(
         &mut self,
         authorization_list: Vec<Authorization>,
@@ -1030,7 +1037,8 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         let state = self.state_mut();
         let mut warm_authority: Vec<H160> = Vec::with_capacity(authorization_list.len());
         for authority in authorization_list {
-            // If EIP-7702 Spec validation steps 1, 3 return false.
+            // The transaction layer keeps one prepared entry per signed authorization. An entry
+            // that failed step 1 or 3 remains for intrinsic-gas accounting but has no state effects.
             if !authority.is_valid {
                 continue;
             }
@@ -1053,7 +1061,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
                 continue;
             }
 
-            // 7. Add PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST gas to the global refund counter if authority exists in the trie.
+            // 7. Refund PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST if authority is not empty.
             if !state.is_empty(authority.authority) {
                 refunded_accounts += 1;
             }
@@ -1246,10 +1254,11 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         let mut gas_limit = try_or_fail!(self.calc_gas_limit_and_record(target_gas, take_l64));
 
-        if let Some(transfer) = transfer.as_ref() {
-            if take_stipend && transfer.value != U256_ZERO {
-                gas_limit = gas_limit.saturating_add(self.config.call_stipend);
-            }
+        if let Some(transfer) = transfer.as_ref()
+            && take_stipend
+            && transfer.value != U256_ZERO
+        {
+            gas_limit = gas_limit.saturating_add(self.config.call_stipend);
         }
 
         // EIP-7702: an account with a delegation designation runs the code of its target,
@@ -1271,11 +1280,11 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             self.state.touch(context.address);
         }
 
-        if let Some(depth) = self.state.metadata().depth {
-            if depth > self.config.call_stack_limit {
-                let _ = self.exit_substate(&StackExitKind::Reverted);
-                return Capture::Exit((ExitError::CallTooDeep.into(), Vec::new()));
-            }
+        if let Some(depth) = self.state.metadata().depth
+            && depth > self.config.call_stack_limit
+        {
+            let _ = self.exit_substate(&StackExitKind::Reverted);
+            return Capture::Exit((ExitError::CallTooDeep.into(), Vec::new()));
         }
 
         // Transfer funds if needed
@@ -1393,12 +1402,12 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
                     return (e.into(), None, Vec::new());
                 }
 
-                if let Some(limit) = self.config.create_contract_limit {
-                    if out.len() > limit {
-                        self.state.metadata_mut().gasometer.fail();
-                        let _ = self.exit_substate(&StackExitKind::Failed);
-                        return (ExitError::CreateContractLimit.into(), None, Vec::new());
-                    }
+                if let Some(limit) = self.config.create_contract_limit
+                    && out.len() > limit
+                {
+                    self.state.metadata_mut().gasometer.fail();
+                    let _ = self.exit_substate(&StackExitKind::Failed);
+                    return (ExitError::CreateContractLimit.into(), None, Vec::new());
                 }
 
                 // EELS Frontier keeps initcode effects and gas when code deposit cannot be

@@ -13,8 +13,8 @@
 //! Low-level callers who enter and exit a substate manually see settlement on exit,
 //! without the higher-level `Call`/`Create` and `Exit` events.
 
-use crate::runtime::{CreateScheme, ExitReason, Transfer};
 use crate::Context;
+use crate::runtime::{CreateScheme, ExitReason, Transfer};
 use primitive_types::{H160, H256, U256};
 
 environmental::environmental!(listener: dyn EventListener + 'static);

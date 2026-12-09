@@ -1,14 +1,14 @@
 //! Public journal code ownership and export through the backend's `Apply` API.
 
+use aurora_evm::Config;
 use aurora_evm::backend::{
-    Apply, ApplyBackend, ApplyCode, Backend, Basic, Log, MemoryAccount, MemoryBackend,
-    MemoryVicinity, KECCAK_EMPTY,
+    Apply, ApplyBackend, ApplyCode, Backend, Basic, KECCAK_EMPTY, Log, MemoryAccount,
+    MemoryBackend, MemoryVicinity,
 };
 use aurora_evm::executor::stack::{
     JournalCode, MemoryStackAccount, MemoryStackState, StackExitKind, StackState,
     StackSubstateMetadata,
 };
-use aurora_evm::Config;
 use primitive_types::{H160, H256, U256};
 use sha3::{Digest, Keccak256};
 use std::collections::BTreeMap;

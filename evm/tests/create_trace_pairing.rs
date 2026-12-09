@@ -13,7 +13,7 @@ use aurora_evm::backend::{Backend, MemoryAccount, MemoryBackend, MemoryVicinity}
 use aurora_evm::executor::stack::{
     MemoryStackState, StackExecutor, StackExitKind, StackState, StackSubstateMetadata,
 };
-use aurora_evm::tracing::{using, Event, EventListener};
+use aurora_evm::tracing::{Event, EventListener, using};
 use aurora_evm::{Config, CreateScheme, ExitError, ExitReason, ExitSucceed, Opcode};
 use primitive_types::{H160, H256, U256};
 

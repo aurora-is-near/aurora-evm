@@ -650,9 +650,11 @@ fn layouts_do_not_share_jump_destinations() {
 
     assert_eq!(a_destinations.len(), 2);
     assert_eq!(b_destinations.len(), 2);
-    assert!(a_destinations
-        .iter()
-        .all(|position| !b_destinations.contains(position)));
+    assert!(
+        a_destinations
+            .iter()
+            .all(|position| !b_destinations.contains(position))
+    );
 }
 
 #[test]

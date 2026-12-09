@@ -1,4 +1,4 @@
-use super::{dynamic_opcode_cost, Gasometer};
+use super::{Gasometer, dynamic_opcode_cost};
 use crate::prelude::{RefCell, Vec};
 use crate::{Capture, Config, Context, CreateScheme, ExitError, ExitReason, ExternalOperation};
 use crate::{Handler, Opcode, Stack, Transfer};

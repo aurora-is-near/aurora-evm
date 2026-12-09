@@ -1,8 +1,8 @@
 use super::{
-    execute_with_precompiles, revert_code, run_opcode, subcall, Case, Subcaller, CALL_PUSH_GAS,
-    CALL_STIPEND, INTRINSIC_GAS, SUBCALLER, TARGET_PRECOMPILE_GAS,
+    CALL_PUSH_GAS, CALL_STIPEND, Case, INTRINSIC_GAS, SUBCALLER, Subcaller, TARGET_PRECOMPILE_GAS,
+    execute_with_precompiles, revert_code, run_opcode, subcall,
 };
-use aurora_evm::tracing::{using, Event, EventListener};
+use aurora_evm::tracing::{Event, EventListener, using};
 use aurora_evm::{ExitError, ExitReason, Opcode};
 
 #[derive(Debug, PartialEq, Eq)]

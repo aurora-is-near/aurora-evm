@@ -539,7 +539,7 @@ fn affordable_state_access_reads_state_and_charges_the_full_cost() {
 #[cfg(feature = "tracing")]
 mod traced {
     use super::*;
-    use aurora_evm::gasometer::tracing::{using, Event, EventListener};
+    use aurora_evm::gasometer::tracing::{Event, EventListener, using};
 
     /// The `RecordDynamicCost` events of a transaction: the gas cost with the memory expansion
     /// of each dynamic step, and the gas the step had.

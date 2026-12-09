@@ -74,7 +74,7 @@ pub fn finish_create(
     return_data: Vec<u8>,
 ) -> Result<(), ExitReason> {
     runtime.return_data_buffer = return_data;
-    let create_address: H256 = address.map_or_default(Into::into);
+    let create_address = address.map_or(H256::zero(), H256::from);
 
     match reason {
         ExitReason::Succeed(_) => {

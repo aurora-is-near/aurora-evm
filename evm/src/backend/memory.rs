@@ -1,4 +1,4 @@
-use super::{code_hash_of, Apply, ApplyBackend, Backend, Basic, Log, KECCAK_EMPTY};
+use super::{Apply, ApplyBackend, Backend, Basic, KECCAK_EMPTY, Log, code_hash_of};
 use crate::core::utils::{U256_ONE, U256_ZERO};
 use crate::prelude::*;
 use primitive_types::{H160, H256, U256};
@@ -147,14 +147,18 @@ impl Backend for MemoryBackend<'_> {
     }
 
     fn basic(&self, address: H160) -> Basic {
-        self.state.get(&address).map_or_default(|a| Basic {
-            balance: a.balance,
-            nonce: a.nonce,
-        })
+        self.state
+            .get(&address)
+            .map_or_else(Basic::default, |a| Basic {
+                balance: a.balance,
+                nonce: a.nonce,
+            })
     }
 
     fn code(&self, address: H160) -> Vec<u8> {
-        self.state.get(&address).map_or_default(|v| v.code.clone())
+        self.state
+            .get(&address)
+            .map_or_else(Vec::new, |v| v.code.clone())
     }
 
     fn code_hash(&self, address: H160) -> H256 {
@@ -170,7 +174,8 @@ impl Backend for MemoryBackend<'_> {
     fn storage(&self, address: H160, index: H256) -> H256 {
         self.state
             .get(&address)
-            .map_or_default(|v| v.storage.get(&index).copied().unwrap_or_default())
+            .and_then(|v| v.storage.get(&index).copied())
+            .unwrap_or_default()
     }
 
     fn is_empty_storage(&self, address: H160) -> bool {
