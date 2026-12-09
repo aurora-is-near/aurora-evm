@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Update exhaustive event matches: attach storage events to the pending instruction,
   not a second trace row. Track frame depth from executor call/create and exit events.
   Falling off the end of bytecode still produces no synthetic STOP row.
+- **Breaking (tracing):** handle the new executor event `FrameGasSettled` in exhaustive
+  matches. It reports the frame's actual gas limit and unused gas before `Exit`.
+  An attempt rejected before gas is assigned has no settlement.
 - **Breaking:** `Config::max_refund_quotient` is now a `NonZeroU64`. Custom schedules must
   supply a positive divisor; preset refund caps are unchanged.
 - **Breaking (custom schedules only):** A value CALL or CALLCODE must cover
