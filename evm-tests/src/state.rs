@@ -17,6 +17,9 @@ use aurora_evm::ExitReason;
 use primitive_types::H160;
 use std::str::FromStr;
 
+#[cfg(feature = "shared-code")]
+mod shared_code;
+
 /// Runs a test in a separate thread with a specified stack size.
 ///
 /// # Panics
@@ -163,7 +166,7 @@ fn test_run(test_config: &TestConfig, test: &StateTestCase) -> TestExecutionResu
         let is_delegated = original_state.is_delegated(caller);
 
         for (i, state) in states.iter().enumerate() {
-            let mut backend = MemoryBackend::new(&vicinity, original_state.0.clone());
+            let backend = MemoryBackend::new(&vicinity, original_state.0.clone());
             tests_result.total += 1;
 
             // Test case may be expected to fail with an unsupported tx type if the current fork is
@@ -241,6 +244,8 @@ fn test_run(test_config: &TestConfig, test: &StateTestCase) -> TestExecutionResu
             let iter_start = std::time::Instant::now();
 
             let metadata = StackSubstateMetadata::new(gas_limit, &gasometer_config);
+            #[cfg(feature = "shared-code")]
+            let backend = shared_code::SharedCodeBackend::new(backend);
             let executor_state = MemoryStackState::new(metadata, &backend);
             // let precompile = JsonPrecompile::precompile(spec).unwrap();
             let precompile = Precompiles::new(spec);
@@ -351,6 +356,9 @@ fn test_run(test_config: &TestConfig, test: &StateTestCase) -> TestExecutionResu
                 .deposit(caller, amount_to_return_for_caller);
 
             let (values, logs) = executor.into_state().deconstruct();
+            #[cfg(feature = "shared-code")]
+            let backend = backend.into_inner();
+            let mut backend = backend;
             let logs: Vec<Log> = logs.into_iter().collect();
 
             // Logs and the receipt are not part of the post state hash and are compared separately;

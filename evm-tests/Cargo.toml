@@ -31,5 +31,7 @@ serde_json = "1.0"
 
 [features]
 enable-slow-tests = []
+# Run state fixtures with shared pre-state bytecode to exercise the JUMPDEST cache.
+shared-code = []
 print-debug = ["aurora-evm/print-debug"]
 dump-state = ["aurora-evm/with-serde"]

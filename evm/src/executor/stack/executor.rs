@@ -1,6 +1,6 @@
 use crate::backend::Backend;
 use crate::core::utils::{U256_ZERO, U64_MAX};
-use crate::core::{ExitFatal, InterpreterHandler, Machine};
+use crate::core::{ExitFatal, InterpreterHandler, JumpDestCache, Machine};
 use crate::executor::stack::precompile::{
     PrecompileFailure, PrecompileHandle, PrecompileOutput, PrecompileSet,
 };
@@ -415,6 +415,8 @@ pub struct StackExecutor<'config, 'precompiles, S, P> {
     config: &'config Config,
     state: S,
     precompile_set: &'precompiles P,
+    /// Shared by nested calls, including precompile subcalls, until the root execution ends.
+    jump_dests: JumpDestCache,
 }
 
 impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
@@ -440,6 +442,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             config,
             state,
             precompile_set,
+            jump_dests: JumpDestCache::new(),
         }
     }
 
@@ -485,7 +488,27 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
                 inner: MaybeBorrowed::Borrowed(runtime),
             });
         let (reason, _, _) = self.execute_with_call_stack(&mut call_stack);
+        self.jump_dests.clear();
         reason
+    }
+
+    /// Run a transaction or system-call root. A precompile can finish it directly,
+    /// including after nested EVM execution. Release its maps in either case.
+    fn finish_root<T>(
+        &mut self,
+        capture: Capture<(ExitReason, Vec<u8>), T>,
+        into_runtime: impl FnOnce(T) -> TaggedRuntime<'static>,
+    ) -> (ExitReason, Vec<u8>) {
+        let (reason, output) = match capture {
+            Capture::Exit(result) => result,
+            Capture::Trap(interrupt) => {
+                let mut stack = smallvec!(into_runtime(interrupt));
+                let (reason, _, output) = self.execute_with_call_stack(&mut stack);
+                (reason, output)
+            }
+        };
+        self.jump_dests.clear();
+        emit_exit!(reason, output)
     }
 
     /// Execute using Runtimes on the `call_stack` until it returns.
@@ -625,22 +648,15 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         self.warm_addresses_and_storage(caller, address, access_list);
 
-        match self.create_inner(
+        let capture = self.create_inner(
             caller,
             CreateScheme::Legacy { caller },
             value,
             init_code,
             Some(gas_limit),
             false,
-        ) {
-            Capture::Exit((s, v)) => emit_exit!(s, v),
-            Capture::Trap(rt) => {
-                let mut cs: SmallVec<[TaggedRuntime<'_>; DEFAULT_CALL_STACK_CAPACITY]> =
-                    smallvec!(rt.0);
-                let (s, _, v) = self.execute_with_call_stack(&mut cs);
-                emit_exit!(s, v)
-            }
-        }
+        );
+        self.finish_root(capture, |interrupt| interrupt.0)
     }
 
     /// Same as `CREATE` but uses a specified address for created smart contract.
@@ -670,22 +686,15 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         self.warm_addresses_and_storage(caller, address, access_list);
 
-        match self.create_inner(
+        let capture = self.create_inner(
             caller,
             CreateScheme::Fixed(address),
             value,
             init_code,
             Some(gas_limit),
             false,
-        ) {
-            Capture::Exit((s, v)) => emit_exit!(s, v),
-            Capture::Trap(rt) => {
-                let mut cs: SmallVec<[TaggedRuntime<'_>; DEFAULT_CALL_STACK_CAPACITY]> =
-                    smallvec!(rt.0);
-                let (s, _, v) = self.execute_with_call_stack(&mut cs);
-                emit_exit!(s, v)
-            }
-        }
+        );
+        self.finish_root(capture, |interrupt| interrupt.0)
     }
 
     /// Execute a `CREATE2` transaction.
@@ -728,7 +737,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         self.warm_addresses_and_storage(caller, address, access_list);
 
-        match self.create_inner(
+        let capture = self.create_inner(
             caller,
             CreateScheme::Create2 {
                 caller,
@@ -739,15 +748,8 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             init_code,
             Some(gas_limit),
             false,
-        ) {
-            Capture::Exit((s, v)) => emit_exit!(s, v),
-            Capture::Trap(rt) => {
-                let mut cs: SmallVec<[TaggedRuntime<'_>; DEFAULT_CALL_STACK_CAPACITY]> =
-                    smallvec!(rt.0);
-                let (s, _, v) = self.execute_with_call_stack(&mut cs);
-                emit_exit!(s, v)
-            }
-        }
+        );
+        self.finish_root(capture, |interrupt| interrupt.0)
     }
 
     /// Execute a `CALL` transaction with a given parameters
@@ -803,7 +805,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             apparent_value: value,
         };
 
-        match self.call_inner(
+        let capture = self.call_inner(
             address,
             Some(Transfer {
                 source: caller,
@@ -816,15 +818,8 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             false,
             false,
             context,
-        ) {
-            Capture::Exit((s, v)) => emit_exit!(s, v),
-            Capture::Trap(rt) => {
-                let mut cs: SmallVec<[TaggedRuntime<'_>; DEFAULT_CALL_STACK_CAPACITY]> =
-                    smallvec!(rt.0);
-                let (s, _, v) = self.execute_with_call_stack(&mut cs);
-                emit_exit!(s, v)
-            }
-        }
+        );
+        self.finish_root(capture, |interrupt| interrupt.0)
     }
 
     /// Execute a system-level call as defined by EIP-4788, EIP-2935, EIP-7002, EIP-7251,
@@ -856,15 +851,8 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             apparent_value: U256::zero(),
         };
 
-        match self.call_inner(address, None, data, None, false, false, false, context) {
-            Capture::Exit((s, v)) => emit_exit!(s, v),
-            Capture::Trap(rt) => {
-                let mut cs: SmallVec<[TaggedRuntime<'_>; DEFAULT_CALL_STACK_CAPACITY]> =
-                    smallvec!(rt.0);
-                let (s, _, v) = self.execute_with_call_stack(&mut cs);
-                emit_exit!(s, v)
-            }
-        }
+        let capture = self.call_inner(address, None, data, None, false, false, false, context);
+        self.finish_root(capture, |interrupt| interrupt.0)
     }
 
     /// Returns the transaction's used gas, or a candidate limit when [`Config::estimate`] is set.
@@ -1047,7 +1035,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             // 4. Add authority to accessed_addresses (as defined in EIP-2929)
             warm_authority.push(authority.authority);
             // 5. Verify the code of authority is either empty or already delegated.
-            let authority_code = state.code(authority.authority);
+            let authority_code = state.code_rc(authority.authority);
             if !authority_code.is_empty() && !Authorization::is_delegated(&authority_code) {
                 continue;
             }
@@ -1246,13 +1234,14 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             }
         }
 
-        // EIP-7702 - get delegated designation address code
-        // Detect loop for Delegated designation
-        let code = self.authority_code(code_address);
+        // EIP-7702: an account with a delegation designation runs the code of its target,
+        // read as is, so a designation there is not followed and a delegation loop ends.
+        let delegate = self.get_authority_target(code_address);
         // Warm Delegated address after access
-        if let Some(target_address) = self.get_authority_target(code_address) {
+        if let Some(target_address) = delegate {
             self.warm_target((target_address, None));
         }
+        let code = self.state.code_rc(delegate.unwrap_or(code_address));
 
         self.enter_substate(gas_limit, is_static);
         // The entered frame inherits static mode from its caller.
@@ -1344,13 +1333,14 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             };
         }
 
-        let runtime = Runtime::new(
-            Rc::new(code),
+        let machine = Machine::with_cached_code(
+            code,
             Rc::new(input),
-            context,
             self.config.stack_limit,
             self.config.memory_limit,
+            &mut self.jump_dests,
         );
+        let runtime = Runtime::with_machine(machine, context);
 
         Capture::Trap(StackExecutorCallInterrupt(TaggedRuntime {
             kind: RuntimeKind::Call(code_address),
@@ -1576,22 +1566,22 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> Handler
     }
 
     /// Fetch the code size of an address.
-    /// Provide a default implementation by fetching the code.
+    /// The code is fetched to measure it; a backend that shares its code hands it over
+    /// without a copy.
     ///
-    /// According to EIP-7702, the code size of an address is the size of the
-    /// delegated address code size.
+    /// According to EIP-7702, the code size of a delegated address is the size of its
+    /// delegation designation (23 bytes), not of the delegated code.
     /// <https://eips.ethereum.org/EIPS/eip-7702#delegation-designation>
     fn code_size(&mut self, address: H160) -> U256 {
-        let target_code = self.code(address);
-        U256::from(target_code.len())
+        U256::from(self.state.code_rc(address).len())
     }
 
-    /// Fetch the code hash of an address.
-    /// The hash comes from the state, so the code itself is not fetched.
+    /// Return the account's own code hash for `EXTCODEHASH`.
     ///
-    /// According to EIP-1052, the code hash of a non-existent or empty account is zero.
-    /// According to EIP-7702, the code hash of a delegated address is the hash of its
-    /// delegation designation, not of the delegated code.
+    /// EIP-1052 distinguishes an absent or EIP-161-empty account (zero) from a non-empty
+    /// account with no code (Keccak-256 of empty input). For an existing account, the
+    /// executor asks the state for the hash; a backend may return it directly or compute it
+    /// from the code. For EIP-7702, this hashes the designation, not the delegate's code.
     /// <https://eips.ethereum.org/EIPS/eip-7702#delegation-designation>
     fn code_hash(&mut self, address: H160) -> H256 {
         if !self.exists(address) {
@@ -1851,26 +1841,6 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> Handler
         } else {
             None
         }
-    }
-
-    /// Get delegation designator code for the authority code.
-    /// If the code of address is delegation designator, then retrieve code
-    /// from the designation address for the `authority`.
-    /// Detect delegated designation loop and return basic byte code for loop.
-    ///
-    /// It's related to [EIP-7702 Delegation Designation](https://eips.ethereum.org/EIPS/eip-7702#delegation-designation)
-    /// When authority code is found, it should set delegated address to `authority_access` array for
-    /// calculating additional gas cost. Gas must be charged for the authority address and
-    /// for delegated address, for detection is address warm or cold.
-    fn authority_code(&mut self, authority: H160) -> Vec<u8> {
-        if !self.config.has_authorization_list {
-            return self.code(authority);
-        }
-        // Check if it is a loop for Delegated designation
-        self.get_authority_target(authority).map_or_else(
-            || self.code(authority),
-            |target_address| self.code(target_address),
-        )
     }
 
     // Warm target according to EIP-2929
