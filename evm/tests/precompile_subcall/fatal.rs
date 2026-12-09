@@ -205,6 +205,15 @@ fn fatal_closes_each_open_call_or_creation_once() {
             match event {
                 Event::Call { .. } => self.0.push("call"),
                 Event::Create { .. } => self.0.push("create"),
+                Event::FrameGasSettled {
+                    gas_limit,
+                    gas_left,
+                } => {
+                    assert!(gas_limit > 0);
+                    assert_eq!(gas_left, 0);
+
+                    self.0.push("settled");
+                }
                 Event::Exit {
                     reason: ExitReason::Fatal(ExitFatal::NotSupported),
                     ..
@@ -223,13 +232,14 @@ fn fatal_closes_each_open_call_or_creation_once() {
     };
     let mut frames = Frames::default();
     using(&mut frames, || {
-        check_unwind(create_code(&call_code(SUBCALLER)), &host)
+        check_unwind(create_code(&call_code(SUBCALLER)), &host);
     });
 
     assert_eq!(
         frames.0,
         [
-            "call", "create", "call", "call", "call", "fatal", "fatal", "fatal", "fatal", "fatal"
+            "call", "create", "call", "call", "call", "settled", "fatal", "settled", "fatal",
+            "settled", "fatal", "settled", "fatal", "settled", "fatal",
         ]
     );
 }
