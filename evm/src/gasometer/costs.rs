@@ -288,25 +288,36 @@ pub fn suicide_cost(value: U256, is_cold: bool, target_exists: bool, config: &Co
     gas
 }
 
-#[allow(clippy::fn_params_excessive_bools)]
+/// Before EIP-161 every CALL to a missing target pays for a new account. Since
+/// EIP-161 only a nonzero transfer can incur the charge (Yellow Paper, Appendix H).
+pub const fn call_checks_account(value: U256, config: &Config) -> bool {
+    config.empty_considered_exists || !value.is_zero()
+}
+
 pub fn call_cost(
     value: U256,
     is_cold: bool,
     delegated_designator_is_cold: Option<bool>,
-    is_call_or_callcode: bool,
-    is_call: bool,
-    new_account: bool,
+    new_account_charged: bool,
     config: &Config,
 ) -> Result<u64, ExitError> {
-    let transfers_value = value != U256::default();
-    let transfer_cost = xfer_cost(is_call_or_callcode, transfers_value);
+    let transfer_cost = if value.is_zero() {
+        0
+    } else {
+        consts::G_CALLVALUE
+    };
+    let creation_cost = if new_account_charged {
+        consts::G_NEWACCOUNT
+    } else {
+        0
+    };
     let cost = address_access_cost(
         is_cold,
         delegated_designator_is_cold,
         config.gas_call,
         config,
-    ) + transfer_cost
-        + new_cost(is_call, new_account, transfers_value, config);
+    ) + u64::from(transfer_cost)
+        + u64::from(creation_cost);
 
     // Unused stipend returns to the caller; a value call must fund it from its own charge.
     if transfer_cost != 0 && config.call_stipend > cost {
@@ -348,32 +359,5 @@ pub const fn address_access_cost(
         gas
     } else {
         regular_value
-    }
-}
-
-fn xfer_cost(is_call_or_callcode: bool, transfers_value: bool) -> u64 {
-    if is_call_or_callcode && transfers_value {
-        u64::from(consts::G_CALLVALUE)
-    } else {
-        0
-    }
-}
-
-fn new_cost(is_call: bool, new_account: bool, transfers_value: bool, config: &Config) -> u64 {
-    let eip161 = !config.empty_considered_exists;
-    if is_call {
-        if eip161 {
-            if transfers_value && new_account {
-                u64::from(consts::G_NEWACCOUNT)
-            } else {
-                0
-            }
-        } else if new_account {
-            u64::from(consts::G_NEWACCOUNT)
-        } else {
-            0
-        }
-    } else {
-        0
     }
 }
