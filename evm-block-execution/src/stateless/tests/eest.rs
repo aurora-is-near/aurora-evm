@@ -236,8 +236,7 @@ fn fold_post_state(
                     BTreeMap::new()
                 } else {
                     full.get(&address)
-                        .map(|previous| previous.storage.clone())
-                        .unwrap_or_default()
+                        .map_or_else(BTreeMap::new, |previous| previous.storage.clone())
                 };
                 for (slot, value) in account.storage {
                     if value.is_zero() {

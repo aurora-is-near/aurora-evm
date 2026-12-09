@@ -37,6 +37,9 @@ impl From<ExitError> for PrecompileFailure {
 pub trait PrecompileHandle {
     /// Perform subcall in provided context.
     /// Precompile specifies in which context the subcall is executed.
+    /// A fatal subcall is terminal: the precompile must stop. The stack executor
+    /// preserves that fatal reason regardless of the precompile's return value;
+    /// subsequent subcalls do not execute and state changes cannot commit.
     fn call(
         &mut self,
         to: H160,

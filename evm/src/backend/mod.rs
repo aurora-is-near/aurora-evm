@@ -17,12 +17,15 @@ pub const KECCAK_EMPTY: H256 = H256([
 
 /// `keccak256` of the code bytes.
 pub(crate) fn code_hash_of(code: &[u8]) -> H256 {
+    if code.is_empty() {
+        return KECCAK_EMPTY;
+    }
     H256::from_slice(<[u8; 32]>::from(Keccak256::digest(code)).as_slice())
 }
 
 /// Basic account information.
 ///
-#[derive(Clone, Eq, PartialEq, Debug, Default)]
+#[derive(Clone, Copy, Eq, PartialEq, Debug, Default)]
 #[cfg_attr(
     feature = "with-codec",
     derive(scale_codec::Encode, scale_codec::Decode, scale_info::TypeInfo)
@@ -35,7 +38,8 @@ pub struct Basic {
     pub nonce: U256,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, rlp::RlpEncodable, rlp::RlpDecodable)]
+/// An Ethereum log, encoded as RLP `[address, topics, data]` with byte-string data.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[cfg_attr(
     feature = "with-codec",
     derive(scale_codec::Encode, scale_codec::Decode, scale_info::TypeInfo)
@@ -47,6 +51,116 @@ pub struct Log {
     pub data: Vec<u8>,
 }
 
+impl rlp::Encodable for Log {
+    fn rlp_append(&self, stream: &mut rlp::RlpStream) {
+        stream.begin_list(3);
+        stream.append(&self.address);
+        stream.append_list(&self.topics);
+        stream.append(&self.data.as_slice());
+    }
+}
+
+/// Decodes one canonical RLP log: a 20-byte address, a list of 32-byte topics, and byte-string
+/// data. Rejects malformed fields and trailing bytes after the log.
+impl rlp::Decodable for Log {
+    fn decode(rlp: &rlp::Rlp<'_>) -> Result<Self, rlp::DecoderError> {
+        // Rlp's list iterator treats malformed items as the end of the list.
+        // Advance by validated item lengths instead, including within the topics list.
+        fn take_item<'a>(input: &mut &'a [u8]) -> Result<rlp::Rlp<'a>, rlp::DecoderError> {
+            if input.is_empty() {
+                return Err(rlp::DecoderError::RlpIncorrectListLen);
+            }
+
+            let len = rlp::Rlp::new(input).payload_info()?.total();
+            let (item, rest) = input.split_at(len);
+            *input = rest;
+
+            Ok(rlp::Rlp::new(item))
+        }
+
+        if !rlp.is_list() {
+            return Err(rlp::DecoderError::RlpExpectedToBeList);
+        }
+        if rlp.payload_info()?.total() != rlp.as_raw().len() {
+            return Err(rlp::DecoderError::RlpIsTooBig);
+        }
+
+        let mut fields = rlp.data()?;
+        let address = take_item(&mut fields)?;
+        let topics = take_item(&mut fields)?;
+        let data = take_item(&mut fields)?;
+
+        if !fields.is_empty() {
+            return Err(rlp::DecoderError::RlpIncorrectListLen);
+        }
+        if !topics.is_list() {
+            return Err(rlp::DecoderError::RlpExpectedToBeList);
+        }
+
+        let address = address.as_val()?;
+        let mut topic_bytes = topics.data()?;
+        let mut decoded_topics = Vec::new();
+
+        while !topic_bytes.is_empty() {
+            decoded_topics.push(take_item(&mut topic_bytes)?.as_val()?);
+        }
+
+        Ok(Self {
+            address,
+            topics: decoded_topics,
+            data: data.as_val()?,
+        })
+    }
+}
+
+/// An owned code replacement, including an explicit replacement with empty code.
+///
+/// External producers supply only the bytes. Only the journal can attach a cached
+/// hash, and the bytes cannot be mutated while that hash is attached.
+#[derive(Clone, Debug)]
+pub struct ApplyCode {
+    bytes: Vec<u8>,
+    cached_hash: Option<H256>,
+}
+
+impl ApplyCode {
+    /// Carries the hash, if known, from the same immutable journal version as `bytes`.
+    pub(crate) const fn from_parts(bytes: Vec<u8>, cached_hash: Option<H256>) -> Self {
+        Self { bytes, cached_hash }
+    }
+
+    /// Borrows the code without hashing it.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Takes the code without hashing it.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    /// Takes the code and its Keccak-256 hash. Only a cache miss on non-empty code
+    /// requires hashing; clearing code always yields [`KECCAK_EMPTY`].
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<u8>, H256) {
+        let hash = self
+            .cached_hash
+            .unwrap_or_else(|| code_hash_of(&self.bytes));
+        (self.bytes, hash)
+    }
+}
+
+impl From<Vec<u8>> for ApplyCode {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            cached_hash: None,
+        }
+    }
+}
+
 /// Apply state operation.
 #[derive(Clone, Debug)]
 pub enum Apply<I> {
@@ -56,8 +170,8 @@ pub enum Apply<I> {
         address: H160,
         /// Basic information of the address.
         basic: Basic,
-        /// Code. `None` means leaving it unchanged.
-        code: Option<Vec<u8>>,
+        /// Replaces code and hash together. `None` leaves both unchanged.
+        code: Option<ApplyCode>,
         /// Storage iterator.
         storage: I,
         /// Whether storage should be wiped empty before applying the storage
@@ -103,6 +217,14 @@ pub trait Backend {
     fn basic(&self, address: H160) -> Basic;
     /// Get account code.
     fn code(&self, address: H160) -> Vec<u8>;
+    /// Returns the same code bytes as [`Self::code`] at the same state, including for
+    /// accounts without code. The default wraps the vector returned by [`Self::code`].
+    /// Backends that retain code in memory can return a clone of the same `Rc` for repeated
+    /// reads of unchanged code, avoiding a byte copy. Sharing is optional. A caller may keep
+    /// a shared `Rc` until its top-level execution ends.
+    fn code_rc(&self, address: H160) -> Rc<Vec<u8>> {
+        Rc::new(self.code(address))
+    }
     /// Get account code hash: `keccak256` of the code, [`KECCAK_EMPTY`] for an account
     /// without code, including a non-existent one.
     ///
@@ -118,8 +240,11 @@ pub trait Backend {
     fn storage(&self, address: H160, index: H256) -> H256;
     /// Check if the storage of the address is empty.
     fn is_empty_storage(&self, address: H160) -> bool;
-    /// Get original storage value of address at index, if available.
-    fn original_storage(&self, address: H160, index: H256) -> Option<H256>;
+    /// Returns the slot's original value for SSTORE net metering (EIP-2200).
+    ///
+    /// A transaction-entry snapshot can delegate to [`Self::storage`]. An overlay must
+    /// preserve the original across writes; zero denotes an empty slot, not missing data.
+    fn original_storage(&self, address: H160, index: H256) -> H256;
     /// CANCUN hard fork
     /// [EIP-4844]: Shard Blob Transactions
     /// [EIP-7516]: BLOBBASEFEE instruction
@@ -195,8 +320,8 @@ mod tests {
         fn is_empty_storage(&self, _: H160) -> bool {
             true
         }
-        fn original_storage(&self, _: H160, _: H256) -> Option<H256> {
-            None
+        fn original_storage(&self, _: H160, _: H256) -> H256 {
+            H256::zero()
         }
         fn blob_gas_price(&self) -> Option<u128> {
             None
@@ -213,6 +338,7 @@ mod tests {
 
     #[test]
     fn keccak_empty_is_the_hash_of_empty_code() {
+        assert_eq!(KECCAK_EMPTY.as_bytes(), &Keccak256::digest([])[..]);
         assert_eq!(code_hash_of(&[]), KECCAK_EMPTY);
         assert_ne!(code_hash_of(&[0x00]), KECCAK_EMPTY);
     }
@@ -229,6 +355,21 @@ mod tests {
         assert_eq!(code_hash, code_hash_of(&code));
         assert_ne!(code_hash, KECCAK_EMPTY);
         assert!(has_code);
+    }
+
+    #[test]
+    fn default_code_rc_wraps_a_fresh_copy_of_code() {
+        let address = H160::zero();
+        let code = vec![0x60, 0x01, 0x00];
+        let contract = CodeOnly(code.clone());
+        let first = contract.code_rc(address);
+        let second = contract.code_rc(address);
+
+        // Nobody else owns the default result, so nothing can present it again.
+        assert_eq!(*first, code);
+        assert_eq!(Rc::strong_count(&first), 1);
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert!(CodeOnly(Vec::new()).code_rc(address).is_empty());
     }
 
     #[test]

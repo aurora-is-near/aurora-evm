@@ -5,6 +5,174 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `Memory::effective_data()` returns an MSIZE-sized snapshot, borrowing materialized
+  bytes when possible and padding unwritten bytes with zeroes when needed.
+- `Backend::code_rc` defaults to wrapping the result of `code`. Backends can override it
+  to share existing code without copying its bytes.
+
+### Changed
+
+- **Breaking:** `GasCost` is now non-exhaustive. `GasCost::Call::new_account_charged`
+  replaces `target_exists`: set it when the new-account surcharge is due, not when the
+  target exists. `CALL` pricing records `ExternalOperation::IsEmpty` and queries the
+  target only when its status can affect that surcharge. `CALLCODE`, `DELEGATECALL`,
+  and `STATICCALL` no longer carry `target_exists` or record `IsEmpty` during pricing.
+  Ethereum gas charges are unchanged.
+- **Breaking:** `Apply::Modify::code` is now `Option<ApplyCode>`. Producers use
+  `Some(bytes.into())` to replace code, including clearing it, or `None` to preserve it.
+  Producers holding a `JournalCode` use `into_apply_code()` to preserve its cached hash.
+  Consumers storing a code hash should use `into_parts()` to take both bytes and hash,
+  reusing any journal hash instead of computing it again. Byte-only consumers use
+  `as_bytes()` or `into_bytes()` without forcing a hash. External producers cannot
+  supply an unchecked hash.
+- Committing nested memory frames merges storage and access lists without rebuilding a
+  large parent for each small child. Exporting the journal walks accounts and slots in order.
+- **Breaking (tracing):** A rejected opcode now emits `StepResult(Exit)`.
+  `StepResult(Trap)` is a handoff, not completion: record one opcode result on the new
+  `TrapResult` event after runtime handling, including storage access and nested calls.
+  Update exhaustive event matches: attach storage events to the pending instruction,
+  not a second trace row. Track frame depth from executor call/create and exit events.
+  Falling off the end of bytecode still produces no synthetic STOP row.
+- **Breaking (tracing):** handle the new executor event `FrameGasSettled` in exhaustive
+  matches. It reports the frame's actual gas limit and unused gas before `Exit`.
+  An attempt rejected before gas is assigned has no settlement.
+- **Breaking:** `Config::max_refund_quotient` is now a `NonZeroU64`. Custom schedules must
+  supply a positive divisor; preset refund caps are unchanged.
+- **Breaking (custom schedules only):** A value CALL or CALLCODE must cover
+  `Config::call_stipend` from its own opcode charge, in ordinary execution and in estimate
+  mode; otherwise it fails with `OutOfGas`. Presets are unaffected: their stipend of 2,300 is
+  below the 9,000 charged for a value transfer.
+- **Breaking (estimate mode only):** Frames use ordinary SSTORE pricing and gas forwarding.
+  `StackExecutor::used_gas()` now reports an optimistic candidate: take the larger of gross
+  gas and the calldata floor, add the configured stipend, scale by 64/63 and cap at the root
+  gas limit. Refunds do not reduce the candidate. Verify it by re-executing on the same state;
+  it is not a gas bill or a guaranteed limit.
+- **Breaking:** `MemoryStackAccount::code` is now `JournalCode`, the journal's code override.
+  `JournalCode::default()` keeps the backend code; `bytes.into()` installs the bytes, and
+  empty bytes clear the code.
+  `MemoryStackAccount`, `MemoryStackSubstate`, and `MemoryStackState` no longer implement
+  `Send` or `Sync`.
+- Memory stack frames share the immutable bytes and lazy hash of each installed code version.
+  The first hash request fills the cache even if it comes from a child that later reverts.
+  Explicitly cleared code needs no allocation and returns the known empty hash.
+- **Breaking:** `Backend::original_storage` now returns `H256` instead of `Option<H256>`.
+  Transaction-entry snapshots may return `self.storage(address, index)`; journaled backends
+  must return the original, not the current slot value. Only legacy SSTORE pricing skips this read.
+- **Breaking:** `Config` adds `has_static_call` and `create_fails_on_code_deposit_oog`.
+  Exhaustive struct literals must supply both fields; existing preset constructors set
+  them according to the corresponding EIP-214 and EIP-2 rules.
+- CREATE and CREATE2 validate the EIP-3860 initcode size and charge its word cost during
+  opcode pricing, before copying or hashing initcode and invoking the creation handler.
+  The initcode fee is included in `RecordDynamicCost`, replacing the later `RecordCost`
+  event; oversized initcode fails pricing with `OutOfGas` without a gasometer cost event
+  for the rejected opcode.
+- **Breaking:** `GasCost::Create` is now `GasCost::Create { len: U256 }`, carrying the
+  initcode length like `Create2`. Both variants include the EIP-3860 word cost and size
+  check when enabled, including through the public `Gasometer::gas_cost` and
+  `Gasometer::record_dynamic_cost` methods. Direct callers of `StackExecutor`'s
+  `Handler::create` must include EIP-3860 in their opcode validation/pricing;
+  the callback no longer performs that charge.
+- CALL-family opcodes read their memory operands before the target is warmed or inspected,
+  so operand errors precede those `Handler` calls. For a cold target delegating to itself
+  (EIP-7702), the `GasCost` of a CALL-family opcode reports the target cold and the delegate
+  warm; the total charge is unchanged.
+- An opcode rejected before its state access (see below) records no gas and consumes all
+  remaining gas. With the `tracing` feature, the gasometer emits one `RecordDynamicCost`
+  event for it, carrying the gas it checked (the cost known before the access) and the
+  memory gas, where the full cost was reported before; the snapshot still carries the gas
+  the step had.
+- A `CALL` with value in a static context, and a `DELEGATECALL` on a configuration without
+  it, fail with `InvalidCode` even when their memory operands are missing or do not fit
+  memory, where `StackUnderflow` or `OutOfGas` was reported before; all gas is consumed
+  either way.
+- The `std` feature no longer enables the optional tracing, SCALE, or Serde dependencies
+  on its own; it still forwards their `std` features when they are enabled.
+- `StackExecutor` uses shared code for calls, EIP-7702 designation checks, and
+  `EXTCODESIZE`. Within one top-level execution, call frames reuse jump destination
+  maps, keyed by shared code allocation rather than account address.
+- **Breaking:** `StackExecutor` holds single-threaded `Rc` handles and no longer
+  implements `Send` or `Sync`, even when its state and precompiles do.
+
+### Removed
+
+- **Breaking:** Removed `Handler::authority_code`. Custom handlers should remove this
+  method from their trait implementation; `get_authority_target` is unchanged.
+- The public `gasometer::dynamic_opcode_cost`. Pricing a dynamic opcode now includes the
+  check before its state access, which needs the executor's gasometer, so the function is
+  crate-private and called from `StackExecutor::before_bytecode`.
+
+### Fixed
+
+- If resuming a parent after CALL or CREATE fails, the executor now closes that frame
+  through the normal exit path instead of returning with frames still open. Fatal subcalls
+  discard all affected frames; a precompile cannot turn them into success, revert, or
+  a normal CALL failure.
+- Restore `with-codec` builds: SCALE index 15 remains `InvalidCode`, 16 remains
+  `CreateContractStartingWithEF`, and `UsizeOverflow` uses the distinct index 17.
+- Direct `Gasometer::record_stipend` calls cannot return more gas than was charged: the excess
+  fails the gasometer with `OutOfGas` instead of underflowing the gas used.
+- With a finite `Config::memory_limit`, `Memory::resize_offset` and `Memory::resize_end`
+  now return `OutOfGas` if the word-rounded end exceeds the cap. An opcode exceeding
+  the cap on a read or write halts its frame with `OutOfGas` instead
+  of reading past the cap or reaching a fatal write error. CALL output ranges are checked
+  before child entry; return-data copy failures are not ordinary call failures.
+  Default presets remain uncapped.
+- Committing a child that touches an account no longer discards a parent storage reset
+  or exposes pre-reset slots to later reads and SSTORE pricing.
+- Static calls with custom pre-EIP-161 account-existence rules no longer materialize
+  absent accounts through touches or zero-value transfers. Existing-account touches
+  and CALL pricing are unchanged, including the new-account fee for nested zero-value
+  CALLs and subsequent nonstatic CALLs to the same absent address.
+- STATICCALL is rejected before stack or state access when disabled by `Config` and
+  never charges the new-account fee, including with custom account-existence rules.
+- Frontier contract creation preserves initcode effects and returns an empty contract
+  when code-deposit gas is insufficient. EIP-2 configurations still fail creation.
+- Code-deposit cost overflow now fails the gasometer with `OutOfGas` instead of
+  overflowing or wrapping the charge in the public `Gasometer::record_deposit` method.
+- **Breaking:** `Log` RLP encodes `data` as a byte string, not a list of bytes. The decoder
+  requires exactly one complete log and rejects previously emitted list-form data and trailing bytes.
+- A final CREATE or CREATE2 exceeding the EIP-3860 initcode limit or unable to pay its
+  initcode charge now aborts and rolls back the calling frame through opcode pricing,
+  instead of allowing the frame to succeed at end of code with a failed gasometer.
+  As an additional safeguard, bytecode and precompile exits reject success or revert
+  with a failed gasometer; a successful frame with exactly zero gas remaining is still valid.
+- Precompile subcalls with no explicit gas limit now forward the available gas on Frontier
+  and other pre-EIP-150 configurations instead of failing as if `u64::MAX` were requested.
+  Explicit limits still undergo the fork's existing affordability check.
+- `Gasometer::record_cost` compares the charge with the remaining gas rather than adding it
+  to gas already used. Excessive charges return `OutOfGas` and fail the gasometer instead of
+  overflowing in debug builds or wrapping in release builds, including after a prior failure.
+- With the `tracing` feature, a `CREATE` or `CREATE2` whose creator nonce is `2^64 - 1` emits
+  its `Create` event before the `Exit` event of the `MaxNonce` failure, as creations failing the
+  depth or balance check do. Before, that `Exit` had no matching `Create`, so a tracer pairing
+  the events closed the calling frame instead. A `CREATE2` or fixed-address creation
+  transaction from such a sender now also emits `Create` before its `Exit`. Execution outcomes
+  and gas are unchanged.
+- A precompile's subcall (`PrecompileHandle::call`) is priced as the `CALL` opcode it stands
+  in for, input-memory expansion included: the gas known before the state access is checked
+  before the target is read, and the target and its EIP-7702 delegate become warm in the
+  calling frame. Later accesses pay the warm price unless that frame or an enclosing frame
+  reverts; a callee revert alone preserves this warmth. Before, the target was read before the
+  cost was recorded and stayed cold, so every later access paid the cold price again and a
+  target delegating to itself paid two cold accesses. A subcall with value from a static frame
+  now fails as a `CALL` with value does, instead of transferring.
+- Reject unaffordable CALL-family, SELFDESTRUCT and EIP-2200 SSTORE operations before
+  state access, allowing execution witnesses to omit data those operations never need.
+  The check covers the cost known before the access (Yellow Paper `C_EXTRA` without
+  `C_NEW`, the cold beneficiary access, the EIP-2200 stipend rule); execution outcomes and
+  gas are unchanged, and the public `Handler` trait is unchanged.
+- Estimate mode applies the same EIP-150 forwarding cap as ordinary execution. Previously,
+  requests above the cap, including `CREATE` and precompile subcalls with no explicit gas limit,
+  could fail with `OutOfGas` instead of forwarding the capped amount.
+- In estimate mode (`Config::estimate`), EIP-7702 authorization refunds no longer reduce
+  the reported gas usage. Previously, authorizing an existing account could produce an
+  estimate below the transaction's intrinsic gas requirement. Execution-mode refunds and
+  authorization processing are unchanged.
+
 ## [3.2.0] - 2026-10-28
 
 This release lets backends provide account code hashes and code presence without loading

@@ -37,7 +37,7 @@ pub trait Handler {
     fn storage(&self, address: H160, index: H256) -> H256;
     /// Check if the storage of the address is empty.
     fn is_empty_storage(&self, address: H160) -> bool;
-    /// Get original storage value of address at index.
+    /// Returns the original slot value used to price net-metered SSTOREs.
     fn original_storage(&self, address: H160, index: H256) -> H256;
 
     /// Get the gas left value.
@@ -96,6 +96,8 @@ pub trait Handler {
     /// Return `ExitError`
     fn mark_delete(&mut self, address: H160, target: H160) -> Result<(), ExitError>;
     /// Invoke a create operation.
+    /// The opcode's gas and initcode size checks must have passed before this callback.
+    /// `StackExecutor` includes EIP-3860 in opcode pricing, not in this callback.
     fn create(
         &mut self,
         caller: H160,
@@ -175,10 +177,6 @@ pub trait Handler {
 
     /// Return the target address of the authority delegation designation (EIP-7702).
     fn get_authority_target(&mut self, address: H160) -> Option<H160>;
-
-    /// Get delegation designator code for the authority code.
-    /// EIP-7702
-    fn authority_code(&mut self, authority: H160) -> Vec<u8>;
 
     /// Warm target according to EIP-2929
     fn warm_target(&mut self, target: (H160, Option<H256>));

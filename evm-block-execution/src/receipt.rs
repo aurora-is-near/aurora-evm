@@ -11,19 +11,6 @@ use crate::transaction::TxType;
 use crate::transaction::types::{eip1559, eip2930, eip4844, eip7702};
 use aurora_evm::backend::Log;
 
-/// Appends logs as `[address, topics, data]` receipt entries.
-fn append_logs(stream: &mut rlp::RlpStream, logs: &[Log]) {
-    stream.begin_list(logs.len());
-    for log in logs {
-        stream.begin_list(3);
-        stream.append(&log.address);
-        stream.append_list(&log.topics);
-        // The derived `Encodable for Log` treats `data` as a list of bytes; receipts require one
-        // RLP byte string.
-        stream.append(&log.data.as_slice());
-    }
-}
-
 /// Execution receipt for a single transaction.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Receipt {
@@ -61,7 +48,7 @@ impl Receipt {
         stream.append(&u8::from(self.success));
         stream.append(&self.cumulative_gas_used);
         stream.append(&self.bloom);
-        append_logs(stream, &self.logs);
+        stream.append_list(&self.logs);
     }
 
     /// EIP-2718 encoding: `rlp(body)` for legacy receipts, `type_byte || rlp(body)` otherwise.
