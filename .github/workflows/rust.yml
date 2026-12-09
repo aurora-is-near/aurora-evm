@@ -40,6 +40,10 @@ jobs:
       - name: Run tests with the tracing feature
         run: cargo test -p aurora-evm --features tracing --verbose
 
+      - name: Test the shared-code EEST backend
+        if: matrix.arch == '64-bit'
+        run: cargo test -p aurora-evm-jsontests --features shared-code
+
   ethereum-tests:
     runs-on: ubuntu-latest
     strategy:
@@ -77,12 +81,19 @@ jobs:
           mkdir ethereum-spec-tests
           tar -xzf ethereum-spec-tests.tar.gz -C ethereum-spec-tests fixtures/state_tests
 
-      - name: Run Ethereum state tests
+      - name: Run legacy Ethereum state tests
         run: |
           cargo run -r -p aurora-evm-jsontests -F enable-slow-tests -- state -f \
           ethtests/GeneralStateTests/ \
-          ethtests/LegacyTests/Cancun/GeneralStateTests/ \
-          ethereum-spec-tests/fixtures/state_tests/
+          ethtests/LegacyTests/Cancun/GeneralStateTests/
+
+      - name: Run EEST state tests
+        env:
+          # Exercise shared code on x64; i686 keeps the ordinary copying backend.
+          EEST_FEATURES: ${{ matrix.arch == '64-bit' && 'enable-slow-tests,shared-code' || 'enable-slow-tests' }}
+        run: |
+          cargo run -r -p aurora-evm-jsontests -F "$EEST_FEATURES" -- state -f \
+            ethereum-spec-tests/fixtures/state_tests/
 
       - name: Run Ethereum vm tests
         run: |

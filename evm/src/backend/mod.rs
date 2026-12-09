@@ -217,6 +217,14 @@ pub trait Backend {
     fn basic(&self, address: H160) -> Basic;
     /// Get account code.
     fn code(&self, address: H160) -> Vec<u8>;
+    /// Returns the same code bytes as [`Self::code`] at the same state, including for
+    /// accounts without code. The default wraps the vector returned by [`Self::code`].
+    /// Backends that retain code in memory can return a clone of the same `Rc` for repeated
+    /// reads of unchanged code, avoiding a byte copy. Sharing is optional. A caller may keep
+    /// a shared `Rc` until its top-level execution ends.
+    fn code_rc(&self, address: H160) -> Rc<Vec<u8>> {
+        Rc::new(self.code(address))
+    }
     /// Get account code hash: `keccak256` of the code, [`KECCAK_EMPTY`] for an account
     /// without code, including a non-existent one.
     ///
@@ -347,6 +355,21 @@ mod tests {
         assert_eq!(code_hash, code_hash_of(&code));
         assert_ne!(code_hash, KECCAK_EMPTY);
         assert!(has_code);
+    }
+
+    #[test]
+    fn default_code_rc_wraps_a_fresh_copy_of_code() {
+        let address = H160::zero();
+        let code = vec![0x60, 0x01, 0x00];
+        let contract = CodeOnly(code.clone());
+        let first = contract.code_rc(address);
+        let second = contract.code_rc(address);
+
+        // Nobody else owns the default result, so nothing can present it again.
+        assert_eq!(*first, code);
+        assert_eq!(Rc::strong_count(&first), 1);
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert!(CodeOnly(Vec::new()).code_rc(address).is_empty());
     }
 
     #[test]

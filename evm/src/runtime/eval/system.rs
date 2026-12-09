@@ -130,7 +130,7 @@ pub fn blob_hash<H: Handler>(runtime: &mut Runtime, handler: &H) -> Control<H> {
     Control::Continue
 }
 
-/// NOTE: For EIP-7702 should return 2 (size of `0xEF01`)
+/// Measures the account's own code, including the full 23-byte EIP-7702 designation.
 pub fn extcodesize<H: Handler>(runtime: &mut Runtime, handler: &mut H) -> Control<H> {
     pop_h256!(runtime.machine, address);
     push_u256!(runtime.machine, handler.code_size(address.into()));
@@ -138,7 +138,7 @@ pub fn extcodesize<H: Handler>(runtime: &mut Runtime, handler: &mut H) -> Contro
     Control::Continue
 }
 
-/// NOTE: For EIP-7702 should return  `keccak(0xEF01)`
+/// For an EIP-7702 delegation, returns the hash of the full designation, not its target's code.
 pub fn extcodehash<H: Handler>(runtime: &mut Runtime, handler: &mut H) -> Control<H> {
     pop_h256!(runtime.machine, address);
     push_h256!(runtime.machine, handler.code_hash(address.into()));
@@ -146,7 +146,7 @@ pub fn extcodehash<H: Handler>(runtime: &mut Runtime, handler: &mut H) -> Contro
     Control::Continue
 }
 
-/// NOTE: For EIP-7702 should not copy from designated address
+/// Copies the account's own code. An EIP-7702 designation is copied as is, never followed.
 pub fn extcodecopy<H: Handler>(runtime: &mut Runtime, handler: &H) -> Control<H> {
     pop_h256!(runtime.machine, address);
     pop_u256!(runtime.machine, memory_offset, code_offset, len);

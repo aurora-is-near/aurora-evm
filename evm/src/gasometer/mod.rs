@@ -40,12 +40,14 @@ macro_rules! event {
     ($x:expr) => {};
 }
 
+#[cfg(test)]
+mod call_pricing_tests;
 mod consts;
 mod costs;
 mod memory;
 mod utils;
 
-pub(crate) use costs::code_deposit_cost;
+pub(crate) use costs::{call_checks_account, code_deposit_cost};
 
 use crate::core::utils::U256_ZERO;
 use crate::core::{ExitError, Opcode, Stack};
@@ -941,10 +943,6 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
                 gas: stack.peek(0)?,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists: {
-                    handler.record_external_operation(crate::core::ExternalOperation::IsEmpty)?;
-                    handler.exists(target)
-                },
             }
         }
         Opcode::STATICCALL if config.has_static_call => {
@@ -961,10 +959,6 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
                 gas: stack.peek(0)?,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists: {
-                    handler.record_external_operation(crate::core::ExternalOperation::IsEmpty)?;
-                    handler.exists(target)
-                },
             }
         }
         Opcode::STATICCALL => GasCost::Invalid(opcode),
@@ -1008,10 +1002,6 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
                 gas: stack.peek(0)?,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists: {
-                    handler.record_external_operation(crate::core::ExternalOperation::IsEmpty)?;
-                    handler.exists(target)
-                },
             }
         }
         Opcode::DELEGATECALL => GasCost::Invalid(opcode),
@@ -1117,9 +1107,9 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
                 gas: stack.peek(0)?,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists: {
+                new_account_charged: call_checks_account(value, config) && {
                     handler.record_external_operation(crate::core::ExternalOperation::IsEmpty)?;
-                    handler.exists(target)
+                    !handler.exists(target)
                 },
             }
         }
@@ -1251,50 +1241,41 @@ impl Inner<'_> {
                 value,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists,
+                new_account_charged,
                 ..
             } => costs::call_cost(
                 value,
                 target_is_cold,
                 delegated_designator_is_cold,
-                true,
-                true,
-                !target_exists,
+                new_account_charged,
                 self.config,
             )?,
             GasCost::CallCode {
                 value,
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists,
                 ..
             } => costs::call_cost(
                 value,
                 target_is_cold,
                 delegated_designator_is_cold,
-                true,
                 false,
-                !target_exists,
                 self.config,
             )?,
             GasCost::DelegateCall {
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists,
                 ..
             }
             | GasCost::StaticCall {
                 target_is_cold,
                 delegated_designator_is_cold,
-                target_exists,
                 ..
             } => costs::call_cost(
                 U256_ZERO,
                 target_is_cold,
                 delegated_designator_is_cold,
                 false,
-                false,
-                !target_exists,
                 self.config,
             )?,
 
@@ -1410,8 +1391,8 @@ pub enum GasCost {
         target_is_cold: bool,
         /// True if delegated designator of authority has not been previously accessed in this transaction (EIP-7702)
         delegated_designator_is_cold: Option<bool>,
-        /// Whether the target exists.
-        target_exists: bool,
+        /// Whether this CALL pays the new-account surcharge under the active rules.
+        new_account_charged: bool,
     },
     /// Gas cost for `CALLCODE`.
     CallCode {
@@ -1423,8 +1404,6 @@ pub enum GasCost {
         target_is_cold: bool,
         /// True if delegated designator of authority has not been previously accessed in this transaction (EIP-7702)
         delegated_designator_is_cold: Option<bool>,
-        /// Whether the target exists.
-        target_exists: bool,
     },
     /// Gas cost for `DELEGATECALL`.
     DelegateCall {
@@ -1434,8 +1413,6 @@ pub enum GasCost {
         target_is_cold: bool,
         /// True if delegated designator of authority has not been previously accessed in this transaction (EIP-7702)
         delegated_designator_is_cold: Option<bool>,
-        /// Whether the target exists.
-        target_exists: bool,
     },
     /// Gas cost for `STATICCALL`.
     StaticCall {
@@ -1445,8 +1422,6 @@ pub enum GasCost {
         target_is_cold: bool,
         /// True if delegated designator of authority has not been previously accessed in this transaction (EIP-7702)
         delegated_designator_is_cold: Option<bool>,
-        /// Whether the target exists.
-        target_exists: bool,
     },
     /// Gas cost for `SUICIDE`.
     Suicide {

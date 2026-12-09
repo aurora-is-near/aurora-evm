@@ -11,9 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Memory::effective_data()` returns an MSIZE-sized snapshot, borrowing materialized
   bytes when possible and padding unwritten bytes with zeroes when needed.
+- `Backend::code_rc` defaults to wrapping the result of `code`. Backends can override it
+  to share existing code without copying its bytes.
 
 ### Changed
 
+- **Breaking:** `GasCost` is now non-exhaustive. `GasCost::Call::new_account_charged`
+  replaces `target_exists`: set it when the new-account surcharge is due, not when the
+  target exists. `CALL` pricing records `ExternalOperation::IsEmpty` and queries the
+  target only when its status can affect that surcharge. `CALLCODE`, `DELEGATECALL`,
+  and `STATICCALL` no longer carry `target_exists` or record `IsEmpty` during pricing.
+  Ethereum gas charges are unchanged.
 - **Breaking:** `Apply::Modify::code` is now `Option<ApplyCode>`. Producers use
   `Some(bytes.into())` to replace code, including clearing it, or `None` to preserve it.
   Producers holding a `JournalCode` use `into_apply_code()` to preserve its cached hash.
@@ -83,9 +91,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   either way.
 - The `std` feature no longer enables the optional tracing, SCALE, or Serde dependencies
   on its own; it still forwards their `std` features when they are enabled.
+- `StackExecutor` uses shared code for calls, EIP-7702 designation checks, and
+  `EXTCODESIZE`. Within one top-level execution, call frames reuse jump destination
+  maps, keyed by shared code allocation rather than account address.
+- **Breaking:** `StackExecutor` holds single-threaded `Rc` handles and no longer
+  implements `Send` or `Sync`, even when its state and precompiles do.
 
 ### Removed
 
+- **Breaking:** Removed `Handler::authority_code`. Custom handlers should remove this
+  method from their trait implementation; `get_authority_target` is unchanged.
 - The public `gasometer::dynamic_opcode_cost`. Pricing a dynamic opcode now includes the
   check before its state access, which needs the executor's gasometer, so the function is
   crate-private and called from `StackExecutor::before_bytecode`.
