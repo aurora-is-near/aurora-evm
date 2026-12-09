@@ -85,7 +85,6 @@ impl Handler for Probe {
         fn get_blob_hash(&self, _: usize) -> Option<U256>;
         fn tstore(&mut self, _: H160, _: H256, _: U256) -> Result<(), ExitError>;
         fn tload(&mut self, _: H160, _: H256) -> Result<U256, ExitError>;
-        fn authority_code(&mut self, _: H160) -> Vec<u8>;
         fn warm_target(&mut self, _: (H160, Option<H256>)) -> ();
     }
 }
