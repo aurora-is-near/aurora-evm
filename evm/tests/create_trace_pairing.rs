@@ -10,9 +10,11 @@
 use std::collections::BTreeMap;
 
 use aurora_evm::backend::{Backend, MemoryAccount, MemoryBackend, MemoryVicinity};
-use aurora_evm::executor::stack::{MemoryStackState, StackExecutor, StackSubstateMetadata};
+use aurora_evm::executor::stack::{
+    MemoryStackState, StackExecutor, StackExitKind, StackState, StackSubstateMetadata,
+};
 use aurora_evm::tracing::{using, Event, EventListener};
-use aurora_evm::{Config, ExitError, ExitReason, ExitSucceed, Opcode};
+use aurora_evm::{Config, CreateScheme, ExitError, ExitReason, ExitSucceed, Opcode};
 use primitive_types::{H160, H256, U256};
 
 const CALLER: H160 = H160([0xca; 20]);
@@ -28,18 +30,25 @@ const FAILED_CREATION_GAS: u64 = 21_000 + 3 * 3 + 32_000 + 3 + 3 + 22_100;
 enum Frame {
     Call,
     Create,
+    Settled(u64, u64),
     Exit(ExitReason),
 }
 
 #[derive(Default)]
-struct Frames(Vec<Frame>);
+struct Frames {
+    events: Vec<Frame>,
+}
 
 impl EventListener for Frames {
     fn event(&mut self, event: Event<'_>) {
         match event {
-            Event::Call { .. } => self.0.push(Frame::Call),
-            Event::Create { .. } => self.0.push(Frame::Create),
-            Event::Exit { reason, .. } => self.0.push(Frame::Exit(reason.clone())),
+            Event::Call { .. } => self.events.push(Frame::Call),
+            Event::Create { .. } => self.events.push(Frame::Create),
+            Event::FrameGasSettled {
+                gas_limit,
+                gas_left,
+            } => self.events.push(Frame::Settled(gas_limit, gas_left)),
+            Event::Exit { reason, .. } => self.events.push(Frame::Exit(reason.clone())),
             _ => (),
         }
     }
@@ -132,7 +141,7 @@ fn run(config: &Config, create2: bool, value: u8, creator_nonce: u64) -> Outcome
         )
     });
     Outcome {
-        frames: frames.0,
+        frames: frames.events,
         reason,
         gas: executor.used_gas(),
         failed: executor.state().storage(CREATOR, H256::zero()),
@@ -163,6 +172,7 @@ fn failed_creations_pair_their_create_and_exit_events() {
                     Frame::Call,
                     Frame::Create,
                     Frame::Exit(ExitReason::Error(error)),
+                    Frame::Settled(GAS_LIMIT - 21_000, GAS_LIMIT - outcome.gas),
                     Frame::Exit(stopped.clone()),
                 ],
                 "{case}"
@@ -185,13 +195,19 @@ fn a_successful_creation_pairs_its_create_and_exit_events() {
 
     for create2 in [false, true] {
         let outcome = run(&Config::prague(), create2, 0, 1);
+        // Empty initcode costs no execution gas: the entire EIP-150 allocation returns.
+        let pushes = if create2 { 4 } else { 3 };
+        let available = GAS_LIMIT - 21_000 - 32_000 - 3 * pushes;
+        let allocated = available - available / 64;
 
         assert_eq!(
             outcome.frames,
             [
                 Frame::Call,
                 Frame::Create,
+                Frame::Settled(allocated, allocated),
                 Frame::Exit(stopped.clone()),
+                Frame::Settled(GAS_LIMIT - 21_000, GAS_LIMIT - outcome.gas),
                 Frame::Exit(stopped.clone()),
             ],
             "CREATE2: {create2}"
@@ -226,7 +242,54 @@ fn a_create2_transaction_with_an_exhausted_nonce_pairs_its_events() {
     });
     let max_nonce = ExitReason::Error(ExitError::MaxNonce);
 
-    assert_eq!(frames.0, [Frame::Create, Frame::Exit(max_nonce.clone())]);
+    assert_eq!(
+        frames.events,
+        [Frame::Create, Frame::Exit(max_nonce.clone())]
+    );
     assert_eq!(reason, max_nonce);
     assert_eq!(executor.state().basic(CALLER).nonce, U256::from(u64::MAX));
+}
+
+#[test]
+fn create_collision_consumes_its_allocation_without_starting_initcode() {
+    let config = Config::prague();
+    let vicinity = vicinity();
+    let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+    let state = MemoryStackState::new(StackSubstateMetadata::new(GAS_LIMIT, &config), &backend);
+    let mut executor = StackExecutor::new_with_precompiles(state, &config, &());
+    let target = executor.create_address(CreateScheme::Legacy { caller: CALLER });
+    executor
+        .state_mut()
+        .set_code(target, vec![Opcode::STOP.as_u8()]);
+    let mut frames = Frames::default();
+    let (reason, _) = using(&mut frames, || {
+        executor.transact_create(CALLER, U256::zero(), Vec::new(), GAS_LIMIT, Vec::new())
+    });
+
+    assert_eq!(reason, ExitReason::Error(ExitError::CreateCollision));
+    assert_eq!(
+        frames.events,
+        [
+            Frame::Create,
+            Frame::Settled(GAS_LIMIT - 53_000, 0),
+            Frame::Exit(reason)
+        ]
+    );
+    assert_eq!(executor.used_gas(), GAS_LIMIT);
+}
+
+#[test]
+fn manually_managed_substates_report_only_settlement() {
+    let config = Config::prague();
+    let vicinity = vicinity();
+    let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+    let state = MemoryStackState::new(StackSubstateMetadata::new(GAS_LIMIT, &config), &backend);
+    let mut executor = StackExecutor::new_with_precompiles(state, &config, &());
+    let mut frames = Frames::default();
+    using(&mut frames, || {
+        executor.enter_substate(3000, false);
+        executor.exit_substate(&StackExitKind::Failed).unwrap();
+    });
+
+    assert_eq!(frames.events, [Frame::Settled(3000, 0)]);
 }
