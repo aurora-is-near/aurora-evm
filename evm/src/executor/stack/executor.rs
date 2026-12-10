@@ -357,7 +357,7 @@ pub trait StackState<'config>: Backend {
     fn log(&mut self, address: H160, topics: Vec<H256>, data: Vec<u8>);
     fn set_deleted(&mut self, address: H160);
     fn set_created(&mut self, address: H160);
-    /// Replaces the account's code without updating the EIP-7702 delegation cache; see
+    /// Replaces the account's code. For delegation-cache handling in the in-memory state, see
     /// [`MemoryStackSubstate::set_code`](super::MemoryStackSubstate::set_code).
     fn set_code(&mut self, address: H160, code: Vec<u8>);
     /// # Errors
@@ -1020,7 +1020,8 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
     /// 4. Add `authority` to `accessed_addresses`
     /// 5. Verify the code of `authority` is either empty or already delegated.
     /// 6. Verify the `nonce` of `authority` is equal to `nonce` (of address).
-    /// 7. Add `PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST` gas to the global refund counter if authority exists in the trie.
+    /// 7. Add `PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST` to the gas refund counter
+    ///    if the authority is not empty under EIP-161.
     /// 8. Set the code of `authority` to be `0xef0100 || address`. This is a delegation designation.
     /// 9. Increase the `nonce` of `authority` by one.
     ///
@@ -1068,7 +1069,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
                 continue;
             }
 
-            // 7. Add PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST gas to the global refund counter if authority exists in the trie.
+            // 7. Count this authority for the refund if its pre-update state is not empty.
             if !is_authority_account_empty(basic, &authority_code) {
                 refunded_accounts += 1;
             }

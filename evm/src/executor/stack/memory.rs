@@ -552,31 +552,32 @@ impl<'config> MemoryStackSubstate<'config> {
     ///
     /// # EIP-7702 delegation cache
     ///
-    /// This method does not touch the delegation cache ([`Accessed::authority`]), which maps
-    /// an authority to the delegate named by its code. The cache is layered like the journal:
-    /// a lookup searches the current frame and then its ancestors, while a frame can add and
-    /// remove entries of its own map only. If a child frame replaced or cleared the code of
-    /// an account whose delegation an ancestor had cached,
-    /// [`StackState::get_authority_target`] would keep returning the ancestor's stale
-    /// delegate until that frame exits.
+    /// This method writes the journal, not the delegation cache ([`Accessed::authority`]).
+    /// When execution starts at the root through `transact_*` or `system_call`, a child
+    /// can reuse a cached delegation from its parent: it cannot replace or clear the code
+    /// that established that delegation. There are only two ways the executor writes code:
     ///
-    /// [`StackExecutor`](super::StackExecutor) cannot reach that state, because it changes
-    /// code in two places only:
+    /// - [`transact_call`](super::StackExecutor::transact_call) processes authorizations in
+    ///   the root, before entering the first call frame. Installing or replacing a delegation
+    ///   sets its cache entry; clearing it removes the entry. Nested calls do not process
+    ///   authorization lists. Neither the `transact_create*` entry points nor
+    ///   [`system_call`](super::StackExecutor::system_call) take such a list.
+    /// - Contract creation writes the deployed code only after checking the destination
+    ///   for a collision. A delegation designator is non-empty code, so neither top-level
+    ///   creation nor a nested CREATE or CREATE2 can overwrite it.
     ///
-    /// - Authorization processing (EIP-7702) runs in the root frame, before any code
-    ///   executes, and updates the cache itself. The root frame has no ancestor.
-    /// - The code deposit of CREATE and CREATE2 targets an account without code. An account
-    ///   holding a delegation designator has code, so the creation fails its collision
-    ///   check first.
+    /// [`StackState::get_authority_target`] caches only a delegation it actually finds,
+    /// never a miss. A lookup before contract creation therefore cannot leave a stale
+    /// negative result. If a child finds a delegation, its entry is still valid when
+    /// merged into the parent on commit; revert and discard drop the child's entry.
     ///
-    /// No opcode changes the code of an existing account in any other way.
-    ///
-    /// A host that changes the code of a delegated account itself, through this method,
-    /// [`StackState::set_code`] or [`MemoryStackState::account_mut`], is outside that
-    /// guarantee. In the root frame it must update the cache with
-    /// [`StackSubstateMetadata::add_authority`] or
-    /// [`StackSubstateMetadata::remove_authority`]. In a child frame this is not supported:
-    /// a removal there cannot hide an entry cached by an ancestor.
+    /// A host that calls this method directly or writes code via [`MemoryStackState::account_mut`]
+    /// bypasses those rules. At the root it must keep the cache in sync with
+    /// [`StackSubstateMetadata::add_authority`] or [`StackSubstateMetadata::remove_authority`].
+    /// Manually clearing an inherited delegation in a child is not supported: lookup falls
+    /// back to the ancestor, even if the child removes its local entry. Revert or discard
+    /// drops the code change; commit propagates the new code but does not remove the stale
+    /// ancestor entry.
     pub fn set_code<B: Backend>(&mut self, address: H160, code: Vec<u8>, backend: &B) {
         self.account_mut(address, backend).code = code.into();
     }
