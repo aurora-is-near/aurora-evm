@@ -96,6 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   maps, keyed by shared code allocation rather than account address.
 - **Breaking:** `StackExecutor` holds single-threaded `Rc` handles and no longer
   implements `Send` or `Sync`, even when its state and precompiles do.
+- EIP-7702 authorization processing decides the refund for a non-empty authority from
+  the code and basic fields it has already read. It no longer queries `Backend::basic` and
+  `Backend::has_code` a second time for that decision.
 
 ### Removed
 

@@ -549,6 +549,34 @@ impl<'config> MemoryStackSubstate<'config> {
     ///
     /// Empty bytes record [`JournalCode::Empty`] without allocating; non-empty bytes
     /// record a new [`JournalCode::Bytecode`] version whose hash is not computed yet.
+    ///
+    /// # EIP-7702 delegation cache
+    ///
+    /// This method does not touch the delegation cache ([`Accessed::authority`]), which maps
+    /// an authority to the delegate named by its code. The cache is layered like the journal:
+    /// a lookup searches the current frame and then its ancestors, while a frame can add and
+    /// remove entries of its own map only. If a child frame replaced or cleared the code of
+    /// an account whose delegation an ancestor had cached,
+    /// [`StackState::get_authority_target`] would keep returning the ancestor's stale
+    /// delegate until that frame exits.
+    ///
+    /// [`StackExecutor`](super::StackExecutor) cannot reach that state, because it changes
+    /// code in two places only:
+    ///
+    /// - Authorization processing (EIP-7702) runs in the root frame, before any code
+    ///   executes, and updates the cache itself. The root frame has no ancestor.
+    /// - The code deposit of CREATE and CREATE2 targets an account without code. An account
+    ///   holding a delegation designator has code, so the creation fails its collision
+    ///   check first.
+    ///
+    /// No opcode changes the code of an existing account in any other way.
+    ///
+    /// A host that changes the code of a delegated account itself, through this method,
+    /// [`StackState::set_code`] or [`MemoryStackState::account_mut`], is outside that
+    /// guarantee. In the root frame it must update the cache with
+    /// [`StackSubstateMetadata::add_authority`] or
+    /// [`StackSubstateMetadata::remove_authority`]. In a child frame this is not supported:
+    /// a removal there cannot hide an entry cached by an ancestor.
     pub fn set_code<B: Backend>(&mut self, address: H160, code: Vec<u8>, backend: &B) {
         self.account_mut(address, backend).code = code.into();
     }
@@ -938,9 +966,12 @@ impl<'backend, 'config, B: Backend> MemoryStackState<'backend, 'config, B> {
 mod tests {
     use super::{CodeWithLazyHash, JournalCode, MemoryStackState, MemoryStackSubstate};
     use crate::backend::{
-        code_hash_of, Apply, Backend, MemoryAccount, MemoryBackend, MemoryVicinity, KECCAK_EMPTY,
+        code_hash_of, Apply, Backend, Basic, MemoryAccount, MemoryBackend, MemoryVicinity,
+        KECCAK_EMPTY,
     };
-    use crate::executor::stack::executor::StackSubstateMetadata;
+    use crate::executor::stack::executor::{
+        is_authority_account_empty, Authorization, StackSubstateMetadata,
+    };
     use crate::executor::stack::StackState;
     use crate::prelude::*;
     use crate::Config;
@@ -1663,6 +1694,102 @@ mod tests {
         assert!(!stack_state.is_empty(addr2));
         // Get code from backend, but in backend code is not empty
         assert_eq!(stack_state.code(addr2), vec![0x42]);
+    }
+
+    /// Three definitions of emptiness must agree for the account as the state sees it: the
+    /// account fields checked by hand, `is_authority_account_empty` (EIP-7702 step 7) and
+    /// `StackState::is_empty`.
+    fn assert_authority_emptiness<B: Backend>(
+        state: &MemoryStackState<'_, '_, B>,
+        address: H160,
+        expected: bool,
+    ) {
+        let basic = state.basic(address);
+        let code = state.code_rc(address);
+        // Every account field takes part: a new field has to be considered here as well.
+        let Basic { balance, nonce } = basic;
+        let by_fields = balance.is_zero() && nonce.is_zero() && code.is_empty();
+
+        assert_eq!(by_fields, expected, "{address:?}");
+        assert_eq!(
+            is_authority_account_empty(basic, &code),
+            expected,
+            "{address:?}"
+        );
+        assert_eq!(state.is_empty(address), expected, "{address:?}");
+    }
+
+    /// EIP-7702 step 7 decides its refund with `is_authority_account_empty` and never calls
+    /// `is_empty`. If the condition of `is_empty` ever changes, this test fails until the
+    /// authority check follows it.
+    #[test]
+    fn authority_emptiness_agrees_with_is_empty_in_every_account_state() {
+        let config = Config::prague();
+        let vicinity = memory_vicinity();
+        let designator =
+            Authorization::new(H160::zero(), H160::repeat_byte(0xde), 0, true).delegation_code();
+        let codes = [Vec::new(), designator, vec![0x00]];
+        let mut cases = Vec::new();
+        for balance in [0, 1] {
+            for nonce in [0, 1] {
+                for (code_index, code) in (0..).zip(&codes) {
+                    let address =
+                        H160::from_low_u64_be(1 + balance * 100 + nonce * 10 + code_index);
+                    cases.push((address, balance, nonce, code.clone()));
+                }
+            }
+        }
+        let stored = cases
+            .iter()
+            .map(|(address, balance, nonce, code)| {
+                (*address, account(*balance, *nonce, code.clone()))
+            })
+            .collect();
+        let backend = MemoryBackend::new(&vicinity, stored);
+        let empty_backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+        let mut from_backend =
+            MemoryStackState::new(StackSubstateMetadata::new(0, &config), &backend);
+        let mut from_journal =
+            MemoryStackState::new(StackSubstateMetadata::new(0, &config), &empty_backend);
+
+        // An account that neither the backend nor the journal knows.
+        assert_authority_emptiness(&from_backend, H160::repeat_byte(0xaa), true);
+
+        for (address, balance, nonce, code) in &cases {
+            let expected = *balance == 0 && *nonce == 0 && code.is_empty();
+
+            // Only the backend knows the account.
+            assert_authority_emptiness(&from_backend, *address, expected);
+
+            // A journal entry without a code record: the code still comes from the backend.
+            from_backend.touch(*address);
+
+            assert_authority_emptiness(&from_backend, *address, expected);
+
+            // The journal alone holds the account.
+            from_journal.set_code(*address, code.clone());
+            from_journal.deposit(*address, U256::from(*balance));
+
+            if *nonce == 1 {
+                from_journal.inc_nonce(*address).unwrap();
+            }
+
+            assert_authority_emptiness(&from_journal, *address, expected);
+
+            // The journal clears the code that the backend still holds.
+            from_backend.set_code(*address, Vec::new());
+
+            assert_authority_emptiness(&from_backend, *address, *balance == 0 && *nonce == 0);
+        }
+
+        // A child frame inherits the entries of its parent.
+        from_journal.enter(0, false);
+
+        for (address, balance, nonce, code) in &cases {
+            let expected = *balance == 0 && *nonce == 0 && code.is_empty();
+
+            assert_authority_emptiness(&from_journal, *address, expected);
+        }
     }
 
     fn account(balance: u64, nonce: u64, code: Vec<u8>) -> MemoryAccount {
