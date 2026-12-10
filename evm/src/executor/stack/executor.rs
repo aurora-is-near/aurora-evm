@@ -1,4 +1,4 @@
-use crate::backend::Backend;
+use crate::backend::{Backend, Basic};
 use crate::core::utils::{U256_ZERO, U64_MAX};
 use crate::core::{ExitFatal, InterpreterHandler, JumpDestCache, Machine};
 use crate::executor::stack::precompile::{
@@ -113,6 +113,18 @@ impl Authorization {
         code.extend(self.address.as_bytes());
         code
     }
+}
+
+/// EIP-161 emptiness of an authority, decided from what steps 5 and 6 of the EIP-7702
+/// authorization procedure have already read: its basic fields and its own code.
+///
+/// Step 7, the refund for an authority that is not empty, therefore asks the state nothing
+/// more. The result must equal [`StackState::is_empty`] for the same account at the same
+/// moment. `Basic` is destructured in full, so a new account field cannot be overlooked here.
+pub const fn is_authority_account_empty(basic: Basic, code: &[u8]) -> bool {
+    let Basic { balance, nonce } = basic;
+
+    balance.is_zero() && nonce.is_zero() && code.is_empty()
 }
 
 #[derive(Default, Clone, Debug)]
@@ -345,6 +357,8 @@ pub trait StackState<'config>: Backend {
     fn log(&mut self, address: H160, topics: Vec<H256>, data: Vec<u8>);
     fn set_deleted(&mut self, address: H160);
     fn set_created(&mut self, address: H160);
+    /// Replaces the account's code. For delegation-cache handling in the in-memory state, see
+    /// [`MemoryStackSubstate::set_code`](super::MemoryStackSubstate::set_code).
     fn set_code(&mut self, address: H160, code: Vec<u8>);
     /// # Errors
     /// Return `ExitError`
@@ -1006,7 +1020,8 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
     /// 4. Add `authority` to `accessed_addresses`
     /// 5. Verify the code of `authority` is either empty or already delegated.
     /// 6. Verify the `nonce` of `authority` is equal to `nonce` (of address).
-    /// 7. Add `PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST` gas to the global refund counter if authority exists in the trie.
+    /// 7. Add `PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST` to the gas refund counter
+    ///    if the authority is not empty under EIP-161.
     /// 8. Set the code of `authority` to be `0xef0100 || address`. This is a delegation designation.
     /// 9. Increase the `nonce` of `authority` by one.
     ///
@@ -1049,12 +1064,13 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             }
 
             // 6. Verify the nonce of authority is equal to nonce.
-            if state.basic(authority.authority).nonce != U256::from(authority.nonce) {
+            let basic = state.basic(authority.authority);
+            if basic.nonce != U256::from(authority.nonce) {
                 continue;
             }
 
-            // 7. Add PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST gas to the global refund counter if authority exists in the trie.
-            if !state.is_empty(authority.authority) {
+            // 7. Count this authority for the refund if its pre-update state is not empty.
+            if !is_authority_account_empty(basic, &authority_code) {
                 refunded_accounts += 1;
             }
             // 8. Set the code of authority to be `0xef0100 || address`. This is a delegation designation.
