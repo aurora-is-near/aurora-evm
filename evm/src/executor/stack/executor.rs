@@ -1618,11 +1618,6 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> Handler
         self.state.storage(address, index)
     }
 
-    /// Check is account storage empty
-    fn is_empty_storage(&self, address: H160) -> bool {
-        self.state.is_empty(address)
-    }
-
     fn original_storage(&self, address: H160, index: H256) -> H256 {
         self.state.original_storage(address, index)
     }

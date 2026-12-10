@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** Removed the unused `Handler::is_empty_storage` method. Remove it from
+  custom `Handler` implementations. `Backend::is_empty_storage` is unchanged and is
+  still used for contract creation collision checks.
 - **Breaking:** `GasCost` is now non-exhaustive. `GasCost::Call::new_account_charged`
   replaces `target_exists`: set it when the new-account surcharge is due, not when the
   target exists. `CALL` pricing records `ExternalOperation::IsEmpty` and queries the
@@ -107,6 +110,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `MemoryBackend` no longer treats explicitly stored zero values as occupied storage.
+  Zero-only storage can no longer cause a false CREATE or CREATE2 collision.
 - If resuming a parent after CALL or CREATE fails, the executor now closes that frame
   through the normal exit path instead of returning with frames still open. Fatal subcalls
   discard all affected frames; a precompile cannot turn them into success, revert, or
