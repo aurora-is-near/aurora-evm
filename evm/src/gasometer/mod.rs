@@ -536,16 +536,12 @@ impl<'config> Gasometer<'config> {
                 authorization_list_len,
             } => {
                 log_gas!(
-					self,
-					"Record Call {} [gas_transaction_call: {}, zero_data_len: {}, non_zero_data_len: {}, access_list_address_len: {}, access_list_storage_len: {}, authorization_list_len: {}]",
-					cost,
-					self.config.gas_transaction_call,
-					zero_data_len,
-					non_zero_data_len,
-					access_list_address_len,
-					access_list_storage_len,
-					authorization_list_len
-				);
+                    self,
+                    "Record Call {gas_cost} [gas_transaction_call: {}, zero_data_len: {zero_data_len}, \
+                     non_zero_data_len: {non_zero_data_len}, access_list_address_len: {access_list_address_len}, \
+                     access_list_storage_len: {access_list_storage_len}, authorization_list_len: {authorization_list_len}]",
+                    self.config.gas_transaction_call
+                );
             }
             TransactionCost::Create {
                 zero_data_len,
@@ -555,16 +551,12 @@ impl<'config> Gasometer<'config> {
                 initcode_cost,
             } => {
                 log_gas!(
-					self,
-					"Record Create {} [gas_transaction_create: {}, zero_data_len: {}, non_zero_data_len: {}, access_list_address_len: {}, access_list_storage_len: {}, initcode_cost: {}]",
-					cost,
-					self.config.gas_transaction_create,
-					zero_data_len,
-					non_zero_data_len,
-					access_list_address_len,
-					access_list_storage_len,
-					initcode_cost
-				);
+                    self,
+                    "Record Create {gas_cost} [gas_transaction_create: {}, zero_data_len: {zero_data_len}, \
+                     non_zero_data_len: {non_zero_data_len}, access_list_address_len: {access_list_address_len}, \
+                     access_list_storage_len: {access_list_storage_len}, initcode_cost: {initcode_cost}]",
+                    self.config.gas_transaction_create
+                );
             }
         }
         if self.gas() < gas_cost {

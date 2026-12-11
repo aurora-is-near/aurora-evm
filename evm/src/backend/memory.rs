@@ -176,7 +176,7 @@ impl Backend for MemoryBackend<'_> {
     fn is_empty_storage(&self, address: H160) -> bool {
         self.state
             .get(&address)
-            .is_none_or(|v| v.storage.is_empty())
+            .is_none_or(|account| account.storage.values().all(H256::is_zero))
     }
 
     fn original_storage(&self, address: H160, index: H256) -> H256 {
@@ -295,6 +295,71 @@ mod tests {
         let code_hash = backend.code_hash(address);
         assert_eq!(code_hash, code_hash_of(&backend.code(address)));
         assert_eq!(backend.has_code(address), code_hash != KECCAK_EMPTY);
+    }
+
+    #[test]
+    fn storage_emptiness_depends_on_values_not_map_entries() {
+        let env = vicinity();
+        let funded = H160::repeat_byte(1);
+        let storage_only = H160::repeat_byte(2);
+        let empty = H160::repeat_byte(3);
+        let mut zero_slot = account(1, 0, Vec::new());
+        zero_slot.storage.insert(H256::zero(), H256::zero());
+        let mut nonzero_slot = MemoryAccount::default();
+        nonzero_slot
+            .storage
+            .insert(H256::zero(), H256::repeat_byte(1));
+        let backend = MemoryBackend::new(
+            &env,
+            BTreeMap::from([
+                (funded, zero_slot),
+                (storage_only, nonzero_slot),
+                (empty, MemoryAccount::default()),
+            ]),
+        );
+
+        assert!(backend.is_empty_storage(H160::zero()));
+        assert!(backend.is_empty_storage(empty));
+        assert!(backend.is_empty_storage(funded));
+        assert!(!backend.is_empty_storage(storage_only));
+    }
+
+    #[test]
+    fn create_ignores_zero_slots_but_collides_on_nonzero_storage() {
+        use crate::executor::stack::{MemoryStackState, StackExecutor, StackSubstateMetadata};
+        use crate::{Config, CreateScheme, ExitError, ExitReason};
+
+        const GAS_LIMIT: u64 = 100_000;
+        let env = vicinity();
+        let config = Config::prague();
+        let caller = H160::repeat_byte(1);
+        let mut backend = MemoryBackend::new(&env, BTreeMap::new());
+        let target = {
+            let state =
+                MemoryStackState::new(StackSubstateMetadata::new(GAS_LIMIT, &config), &backend);
+            StackExecutor::new_with_precompiles(state, &config, &())
+                .create_address(CreateScheme::Legacy { caller })
+        };
+        // Each transaction starts from the supplied backend, without applying the previous one.
+        let create = |backend: &MemoryBackend<'_>| {
+            let state =
+                MemoryStackState::new(StackSubstateMetadata::new(GAS_LIMIT, &config), backend);
+            StackExecutor::new_with_precompiles(state, &config, &())
+                .transact_create(caller, U256::zero(), Vec::new(), GAS_LIMIT, Vec::new())
+                .0
+        };
+        let slots = &mut backend.state_mut().entry(target).or_default().storage;
+        slots.insert(H256::zero(), H256::zero());
+        let result = create(&backend);
+
+        assert!(result.is_succeed(), "{result:?}");
+
+        // Keep the zero slot first so checking only the first value would miss the collision.
+        let slots = &mut backend.state_mut().entry(target).or_default().storage;
+        slots.insert(H256::repeat_byte(1), H256::repeat_byte(1));
+        let result = create(&backend);
+
+        assert_eq!(result, ExitReason::Error(ExitError::CreateCollision));
     }
 
     #[test]

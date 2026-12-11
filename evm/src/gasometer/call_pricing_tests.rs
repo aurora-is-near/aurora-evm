@@ -61,7 +61,6 @@ impl Handler for Probe {
         fn code_hash(&mut self, _: H160) -> H256;
         fn code(&self, _: H160) -> Vec<u8>;
         fn storage(&self, _: H160, _: H256) -> H256;
-        fn is_empty_storage(&self, _: H160) -> bool;
         fn original_storage(&self, _: H160, _: H256) -> H256;
         fn gas_left(&self) -> U256;
         fn gas_price(&self) -> U256;

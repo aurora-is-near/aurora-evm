@@ -53,4 +53,5 @@ with-serde = [
 tracing = ["environmental"]
 force-debug = []
 create-fixed = []
-print-debug = []
+# Requires std for stdout: prints opcodes and storage writes, plus gas details with force-debug.
+print-debug = ["std"]
