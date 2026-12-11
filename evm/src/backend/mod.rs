@@ -238,7 +238,7 @@ pub trait Backend {
     }
     /// Get storage value of address at index.
     fn storage(&self, address: H160, index: H256) -> H256;
-    /// Check if the storage of the address is empty.
+    /// Returns true if the account has no nonzero storage values.
     fn is_empty_storage(&self, address: H160) -> bool;
     /// Returns the slot's original value for SSTORE net metering (EIP-2200).
     ///
