@@ -450,14 +450,12 @@ pub fn create<H: Handler>(runtime: &mut Runtime, is_create2: bool, handler: &mut
 
     match handler.create(runtime.context.address, scheme, value, code, None) {
         Capture::Exit((reason, return_data)) => {
-            // The `Capture::Exit` case used to always have `address: None` because it was only returned when
-            // the call to `create_inner` encountered an error and therefore no contract was created. The happy
-            // path is returning `Capture::Trap` and `finish_create` ends up being called later
-            // with the created address as part of the EVM call stack handling logic.
-            // And it means that the `Capture::Exit` case only happens if there was an error - `ExitError`.
+            // An immediate exit carries no address: a creation that succeeds must trap, so
+            // that `finish_create` is called with the created address. A rejection, a
+            // revert and a fatal exit are all valid here.
             debug_assert!(
-                reason.is_error(),
-                "ExitReason for finish_create should be only ExitError"
+                !reason.is_succeed(),
+                "a successful creation must be completed through a trap"
             );
             match super::finish_create(runtime, reason, None, return_data) {
                 Ok(()) => Control::Continue,

@@ -1198,7 +1198,10 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         // Check nonce and increment it for created address after  entering substate
         if self.config.create_increase_nonce {
-            try_or_fail!(self.state.inc_nonce(address));
+            if let Err(error) = self.state.inc_nonce(address) {
+                try_or_fail!(self.exit_substate(&StackExitKind::Failed));
+                return Capture::Exit((error.into(), Vec::new()));
+            }
         }
 
         // Transfer funds if needed
