@@ -154,6 +154,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Gasometer::record_cost` compares the charge with the remaining gas rather than adding it
   to gas already used. Excessive charges return `OutOfGas` and fail the gasometer instead of
   overflowing in debug builds or wrapping in release builds, including after a prior failure.
+- `Gasometer::record_dynamic_cost` debits the memory and opcode cost from the gas still
+  available instead of adding them to the gas already used. A charge whose total does not fit
+  in `u64` returns `OutOfGas` and fails the gasometer. Before, with a gas limit of `u64::MAX`
+  such a charge could be accepted and overflow the gas used, panicking in debug builds and
+  wrapping in release builds; once the frame had paid for memory, the error was returned but
+  the gasometer kept reporting gas and accepting later charges.
 - With the `tracing` feature, a `CREATE` or `CREATE2` whose creator nonce is `2^64 - 1` emits
   its `Create` event before the `Exit` event of the `MaxNonce` failure, as creations failing the
   depth or balance check do. Before, that `Exit` had no matching `Create`, so a tracer pairing
