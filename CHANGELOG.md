@@ -141,6 +141,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when code-deposit gas is insufficient. EIP-2 configurations still fail creation.
 - Code-deposit cost overflow now fails the gasometer with `OutOfGas` instead of
   overflowing or wrapping the charge in the public `Gasometer::record_deposit` method.
+- A creation that cannot set the nonce of the new account closes its frame as failed
+  instead of returning with the frame still open. Before, the caller went on running on the
+  child's gas meter and journal, and exporting the state at the end panicked. The gas
+  allocated to the creation is consumed; the creator's nonce increment is kept.
+- `Handler::create` may finish a creation immediately with a revert or a fatal exit: debug
+  builds no longer panic on them. An immediate success is still rejected in debug builds,
+  because only a trap can deliver the created address.
+- `Runtime::finish_create` keeps return data only for a revert (EIP-211). Data passed with
+  an error or a success no longer reaches `RETURNDATASIZE` and `RETURNDATACOPY`.
+  `StackExecutor` never passed such data, so its results are unchanged.
 - **Breaking:** `Log` RLP encodes `data` as a byte string, not a list of bytes. The decoder
   requires exactly one complete log and rejects previously emitted list-form data and trailing bytes.
 - A final CREATE or CREATE2 exceeding the EIP-3860 initcode limit or unable to pay its

@@ -1,13 +1,14 @@
 //! EIP-3860 failures abort the frame containing CREATE/CREATE2, including at end of code.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use aurora_evm::backend::{Backend, MemoryAccount, MemoryBackend, MemoryVicinity};
+use aurora_evm::backend::{Apply, Backend, Basic, MemoryAccount, MemoryBackend, MemoryVicinity};
 use aurora_evm::executor::stack::{
     MemoryStackState, PrecompileFailure, PrecompileHandle, PrecompileOutput, PrecompileSet,
     StackExecutor, StackSubstateMetadata,
 };
-use aurora_evm::{Config, ExitError, ExitReason, ExitRevert, ExitSucceed};
+use aurora_evm::{Config, CreateScheme, ExitError, ExitReason, ExitRevert, ExitSucceed};
 use primitive_types::{H160, H256, U256};
 
 const CALLER: H160 = H160([0xca; 20]);
@@ -26,14 +27,8 @@ struct Outcome {
     output: Vec<u8>,
 }
 
-fn run(
-    config: &Config,
-    code: Vec<u8>,
-    parent: Option<Vec<u8>>,
-    gas_limit: u64,
-    precompiles: &impl PrecompileSet,
-) -> Outcome {
-    let vicinity = MemoryVicinity {
+fn vicinity() -> MemoryVicinity {
+    MemoryVicinity {
         gas_price: U256::one(),
         effective_gas_price: U256::one(),
         origin: CALLER,
@@ -48,7 +43,17 @@ fn run(
         block_base_fee_per_gas: U256::zero(),
         blob_gas_price: None,
         blob_hashes: Vec::new(),
-    };
+    }
+}
+
+fn run(
+    config: &Config,
+    code: Vec<u8>,
+    parent: Option<Vec<u8>>,
+    gas_limit: u64,
+    precompiles: &impl PrecompileSet,
+) -> Outcome {
+    let vicinity = vicinity();
     let account = |code| MemoryAccount {
         nonce: U256::one(),
         code,
@@ -422,4 +427,91 @@ fn a_frame_can_succeed_with_exactly_zero_gas_left() {
     assert_eq!(result.gas, INTRINSIC + 1);
     assert_eq!(result.logs, 1);
     assert_eq!(result.output, [1]);
+}
+
+/// A backend whose answer for one account changes between two reads: the nonce of `created`
+/// is at its maximum from the second read on.
+struct NonceRaisedAfterFirstRead<'vicinity> {
+    inner: MemoryBackend<'vicinity>,
+    created: H160,
+    read: Cell<bool>,
+}
+
+macro_rules! forward_to_inner {
+    ($(fn $name:ident($($arg:ident: $kind:ty),*) -> $out:ty;)*) => {$(
+        fn $name(&self, $($arg: $kind),*) -> $out {
+            self.inner.$name($($arg),*)
+        }
+    )*};
+}
+
+impl Backend for NonceRaisedAfterFirstRead<'_> {
+    fn basic(&self, address: H160) -> Basic {
+        let mut basic = self.inner.basic(address);
+
+        if address == self.created && self.read.replace(true) {
+            basic.nonce = U256::from(u64::MAX);
+        }
+
+        basic
+    }
+
+    forward_to_inner! {
+        fn gas_price() -> U256;
+        fn origin() -> H160;
+        fn block_hash(number: U256) -> H256;
+        fn block_number() -> U256;
+        fn block_coinbase() -> H160;
+        fn block_timestamp() -> U256;
+        fn block_difficulty() -> U256;
+        fn block_randomness() -> Option<H256>;
+        fn block_gas_limit() -> U256;
+        fn block_base_fee_per_gas() -> U256;
+        fn chain_id() -> U256;
+        fn exists(address: H160) -> bool;
+        fn code(address: H160) -> Vec<u8>;
+        fn storage(address: H160, index: H256) -> H256;
+        fn is_empty_storage(address: H160) -> bool;
+        fn original_storage(address: H160, index: H256) -> H256;
+        fn blob_gas_price() -> Option<u128>;
+        fn get_blob_hash(index: usize) -> Option<U256>;
+    }
+}
+
+#[test]
+fn failed_nonce_initialization_of_the_created_account_discards_the_creation_frame() {
+    let config = Config::prague();
+    let vicinity = vicinity();
+    let inner = MemoryBackend::new(&vicinity, BTreeMap::new());
+    let metadata = || StackSubstateMetadata::new(100_000, &config);
+    let created = StackExecutor::new_with_precompiles(
+        MemoryStackState::new(metadata(), &inner),
+        &config,
+        &(),
+    )
+    .create_address(CreateScheme::Legacy { caller: CALLER });
+    // The collision check reads a zero nonce; loading the account to increment it does not.
+    let backend = NonceRaisedAfterFirstRead {
+        inner,
+        created,
+        read: Cell::new(false),
+    };
+    let state = MemoryStackState::new(metadata(), &backend);
+    let mut executor = StackExecutor::new_with_precompiles(state, &config, &());
+    let (reason, _) =
+        executor.transact_create(CALLER, U256::zero(), Vec::new(), 100_000, Vec::new());
+
+    // The frame is closed as failed, not reverted: all the gas given to it is consumed.
+    assert_eq!(reason, ExitReason::Error(ExitError::MaxNonce));
+    assert_eq!(executor.used_gas(), 100_000);
+
+    // Exporting requires the root frame; only the creator's nonce increment survives.
+    let (changes, _) = executor.into_state().deconstruct();
+    let changes: Vec<_> = changes.into_iter().collect();
+
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(
+        &changes[0],
+        Apply::Modify { address, basic, .. } if *address == CALLER && basic.nonce == U256::one()
+    ));
 }

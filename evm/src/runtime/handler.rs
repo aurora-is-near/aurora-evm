@@ -96,6 +96,9 @@ pub trait Handler {
     /// Invoke a create operation.
     /// The opcode's gas and initcode size checks must have passed before this callback.
     /// `StackExecutor` includes EIP-3860 in opcode pricing, not in this callback.
+    /// A creation that succeeds must be completed through a trap: an immediate exit carries
+    /// no address. An immediate rejection pushes zero, a revert also exposes its payload,
+    /// and a fatal exit halts the caller.
     fn create(
         &mut self,
         caller: H160,
