@@ -325,7 +325,10 @@ impl<'config> Gasometer<'config> {
     /// Record opcode gas cost.
     ///
     /// # Errors
-    /// Return `ExitError`
+    /// Returns the error of an already failed gasometer. Otherwise returns the error of
+    /// pricing `cost` or `memory`, or `OutOfGas` when the remaining gas does not cover the
+    /// memory expansion plus the opcode cost, including a total that does not fit in `u64`;
+    /// the gasometer is then failed.
     pub fn record_dynamic_cost(
         &mut self,
         cost: GasCost,
@@ -377,15 +380,15 @@ impl<'config> Gasometer<'config> {
             snapshot: Some(Snapshot::new(gas_limit, inner_mut)),
         });
 
-        let all_gas_cost = memory_gas
-            .checked_add(used_gas.saturating_add(gas_cost))
-            .ok_or(ExitError::OutOfGas)?;
-        if self.gas_limit < all_gas_cost {
+        // Debit from the available limit: an unrepresentable total is an ordinary
+        // out-of-gas failure, and subsequent charges must see the same failed meter.
+        let Some(after_gas) = (self.gas_limit - used_gas)
+            .checked_sub(memory_gas)
+            .and_then(|remaining| remaining.checked_sub(gas_cost))
+        else {
             self.inner = Err(ExitError::OutOfGas);
             return Err(ExitError::OutOfGas);
-        }
-
-        let after_gas = self.gas_limit - all_gas_cost;
+        };
         try_or_fail!(self.inner, inner_mut.extra_check(cost, after_gas));
 
         inner_mut.used_gas += gas_cost;
@@ -1700,6 +1703,255 @@ mod tests {
         let (_, floor) = Gasometer::intrinsic_gas_and_gas_floor(cost, &Config::prague());
 
         assert_eq!(floor, (1u64 << 32) * 10 + 21000);
+    }
+
+    #[test]
+    fn dynamic_charge_exceeding_remaining_gas_keeps_the_meter_failed() {
+        let config = Config::prague();
+        let word = MemoryCost { offset: 0, len: 32 };
+
+        for memory in [None, Some(word)] {
+            let mut meter = Gasometer::new(u64::MAX, &config);
+            meter.record_cost(u64::MAX - 1).unwrap();
+            let result = meter.record_dynamic_cost(GasCost::Base, memory);
+
+            assert_eq!(result, Err(ExitError::OutOfGas));
+            assert_eq!(meter.gas(), 0);
+            assert_eq!(meter.record_cost(0), Err(ExitError::OutOfGas));
+        }
+    }
+
+    /// A copy charge that costs exactly `gas`: three gas plus three per copied word.
+    fn copy_charge(gas: u64) -> GasCost {
+        GasCost::VeryLowCopy {
+            len: U256::from(gas / 3 - 1) * 32,
+        }
+    }
+
+    fn words(count: usize) -> MemoryCost {
+        MemoryCost {
+            offset: 0,
+            len: 32 * count,
+        }
+    }
+
+    /// One dynamic charge against a meter that has already paid for memory and other gas.
+    #[derive(Clone, Copy, Debug)]
+    struct DynamicCharge {
+        limit: u64,
+        /// Memory words paid for before the charge.
+        paid_words: usize,
+        /// Other gas used before the charge.
+        used: u64,
+        charge: GasCost,
+        /// Gas cost of `charge`.
+        gas_cost: u64,
+        /// Memory the charge asks for.
+        requested: Option<MemoryCost>,
+        /// Gas of all memory paid for once the charge succeeds.
+        memory_gas: u64,
+    }
+
+    impl DynamicCharge {
+        /// Applies the charge and checks the meter against arithmetic that cannot overflow.
+        /// Returns the gas left, or `None` if the charge failed the meter.
+        fn apply(self) -> Option<u64> {
+            let config = Config::prague();
+            let mut meter = Gasometer::new(self.limit, &config);
+            meter
+                .record_dynamic_cost(GasCost::Zero, Some(words(self.paid_words)))
+                .unwrap();
+            meter.record_cost(self.used).unwrap();
+            let result = meter.record_dynamic_cost(self.charge, self.requested);
+            let total =
+                u128::from(self.used) + u128::from(self.memory_gas) + u128::from(self.gas_cost);
+
+            if let Some(left) = u128::from(self.limit).checked_sub(total) {
+                assert_eq!(result, Ok(()), "{self:?}");
+                assert_eq!(u128::from(meter.gas()), left, "{self:?}");
+                assert_eq!(u128::from(meter.total_used_gas()), total, "{self:?}");
+
+                Some(meter.gas())
+            } else {
+                let next = meter.record_dynamic_cost(GasCost::Zero, None);
+
+                assert_eq!(result, Err(ExitError::OutOfGas), "{self:?}");
+                assert_eq!(meter.gas(), 0, "{self:?}");
+                assert_eq!(meter.total_used_gas(), self.limit, "{self:?}");
+                assert_eq!(next, Err(ExitError::OutOfGas), "{self:?}");
+                assert_eq!(meter.record_cost(0), Err(ExitError::OutOfGas), "{self:?}");
+
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_charge_agrees_with_wide_arithmetic_around_every_boundary() {
+        // The charge and its gas cost.
+        let charges = [
+            (GasCost::Zero, 0),
+            (GasCost::Base, 2),
+            (GasCost::VeryLow, 3),
+            (copy_charge(u64::MAX - 3), u64::MAX - 3),
+            (copy_charge(u64::MAX), u64::MAX),
+        ];
+        // Memory words paid for before the charge, the gas they cost, the memory the charge
+        // asks for, and the gas of all memory paid for after it: memory never shrinks, and
+        // only its growth is charged.
+        let memories = [
+            (0, 0, None, 0),
+            (0, 0, Some(words(1)), 3),
+            (1, 3, Some(words(2)), 6),
+            (2, 6, Some(words(2)), 6),
+            (2, 6, Some(words(1)), 6),
+            (2, 6, None, 6),
+        ];
+        let mut accepted = 0;
+        let mut rejected = 0;
+
+        for limit in [12, 1 << 32, u64::MAX - 1, u64::MAX] {
+            for (paid_words, paid_memory, requested, memory_gas) in memories {
+                for (charge, gas_cost) in charges {
+                    // Prior use that puts the total within two gas of the limit on either
+                    // side, and both ends of the range the meter can hold.
+                    let max_used = limit - paid_memory;
+                    let exact_fit =
+                        i128::from(limit) - i128::from(memory_gas) - i128::from(gas_cost);
+                    let near_the_limit = (-2..=2)
+                        .filter_map(|offset| u64::try_from(exact_fit + offset).ok())
+                        .filter(|used| *used <= max_used);
+
+                    for used in near_the_limit.chain([0, 1, max_used - 1, max_used]) {
+                        let case = DynamicCharge {
+                            limit,
+                            paid_words,
+                            used,
+                            charge,
+                            gas_cost,
+                            requested,
+                            memory_gas,
+                        };
+
+                        if case.apply().is_some() {
+                            accepted += 1;
+                        } else {
+                            rejected += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Both outcomes are exercised, so neither branch of the check is vacuous.
+        assert!(accepted > 100, "{accepted}");
+        assert!(rejected > 100, "{rejected}");
+    }
+
+    #[test]
+    fn dynamic_charge_with_a_total_above_u64_fails_the_meter() {
+        let base = (GasCost::Base, 2);
+        let largest = (copy_charge(u64::MAX), u64::MAX);
+        // Limit, paid memory words, prior use, charge, requested memory, memory gas after.
+        let cases = [
+            // Prior use plus the cost exceeds `u64`, with no memory at all.
+            (u64::MAX, 0, u64::MAX - 1, base, None, 0),
+            // Prior use plus the cost is exactly `u64::MAX`; new memory exceeds it.
+            (u64::MAX, 0, u64::MAX - 2, base, Some(words(1)), 3),
+            // Both the cost and new memory exceed it.
+            (u64::MAX, 0, u64::MAX - 1, base, Some(words(1)), 3),
+            // Memory paid for earlier and prior use fill the limit; the cost exceeds it.
+            (u64::MAX, 1, u64::MAX - 3, base, None, 3),
+            (u64::MAX, 1, u64::MAX - 3, base, Some(words(1)), 3),
+            // The cost alone is `u64::MAX`.
+            (u64::MAX, 0, 1, largest, None, 0),
+            (u64::MAX, 0, 0, largest, Some(words(1)), 3),
+            (u64::MAX, 1, 0, largest, None, 3),
+            // A wrapped sum would be below the limit.
+            (u64::MAX, 0, u64::MAX - 1, largest, None, 0),
+            (u64::MAX, 2, u64::MAX - 6, largest, Some(words(2)), 6),
+            // The same totals against a limit below `u64::MAX`.
+            (u64::MAX - 1, 0, u64::MAX - 2, base, None, 0),
+            (u64::MAX - 1, 0, u64::MAX - 1, largest, None, 0),
+            (u64::MAX - 1, 1, u64::MAX - 4, base, Some(words(2)), 6),
+        ];
+
+        for (limit, paid_words, used, (charge, gas_cost), requested, memory_gas) in cases {
+            let case = DynamicCharge {
+                limit,
+                paid_words,
+                used,
+                charge,
+                gas_cost,
+                requested,
+                memory_gas,
+            };
+
+            assert_eq!(case.apply(), None, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn dynamic_charge_that_exactly_fills_a_u64_limit_is_accepted() {
+        let base = (GasCost::Base, 2);
+        // Paid memory words, prior use, charge, requested memory, memory gas after.
+        let cases = [
+            (0, u64::MAX - 2, base, None, 0),
+            (0, u64::MAX - 5, base, Some(words(1)), 3),
+            // Memory paid for earlier is counted once, whether or not it is requested again.
+            (2, u64::MAX - 8, base, None, 6),
+            (2, u64::MAX - 8, base, Some(words(1)), 6),
+            (2, u64::MAX - 8, base, Some(words(2)), 6),
+            // Only the growth of memory is charged.
+            (1, u64::MAX - 8, base, Some(words(2)), 6),
+            (0, 0, (copy_charge(u64::MAX), u64::MAX), None, 0),
+            (1, 0, (copy_charge(u64::MAX - 3), u64::MAX - 3), None, 3),
+            (
+                0,
+                0,
+                (copy_charge(u64::MAX - 3), u64::MAX - 3),
+                Some(words(1)),
+                3,
+            ),
+        ];
+
+        for (paid_words, used, (charge, gas_cost), requested, memory_gas) in cases {
+            let case = DynamicCharge {
+                limit: u64::MAX,
+                paid_words,
+                used,
+                charge,
+                gas_cost,
+                requested,
+                memory_gas,
+            };
+
+            assert_eq!(case.apply(), Some(0), "{case:?}");
+        }
+    }
+
+    #[test]
+    fn call_gas_check_sees_the_gas_left_after_memory_and_opcode_cost() {
+        // Frontier rejects a CALL that requests more gas than the frame has left.
+        let config = Config::frontier();
+        let call = |gas: u64| GasCost::Call {
+            value: U256::zero(),
+            gas: U256::from(gas),
+            target_is_cold: false,
+            delegated_designator_is_cold: None,
+            new_account_charged: false,
+        };
+
+        // 100 gas, less 7 used, 3 for one word of memory and 40 for the CALL itself.
+        for (requested, left) in [(50, Some(50)), (51, None)] {
+            let mut meter = Gasometer::new(100, &config);
+            meter.record_cost(7).unwrap();
+            let result = meter.record_dynamic_cost(call(requested), Some(words(1)));
+
+            assert_eq!(result.is_ok(), left.is_some());
+            assert_eq!(meter.gas(), left.unwrap_or(0));
+            assert_eq!(meter.total_used_gas(), left.map_or(100, |left| 100 - left));
+        }
     }
 
     #[test]
