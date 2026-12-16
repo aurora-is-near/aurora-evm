@@ -166,6 +166,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the events closed the calling frame instead. A `CREATE2` or fixed-address creation
   transaction from such a sender now also emits `Create` before its `Exit`. Execution outcomes
   and gas are unchanged.
+- `StackExecutor::system_call` no longer prewarms precompiles. `CREATE` and `CREATE2`
+  warm the destination without warming the creator. In a system call, `BALANCE`
+  now costs 2,600 gas instead of 100 when it first touches a cold precompile or creator.
+  Gas of ordinary transactions does not change: they still start with warm precompiles,
+  and the creator is already warm there.
 - A precompile's subcall (`PrecompileHandle::call`) is priced as the `CALL` opcode it stands
   in for, input-memory expansion included: the gas known before the state access is checked
   before the target is read, and the target and its EIP-7702 delegate become warm in the
