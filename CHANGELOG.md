@@ -19,9 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** Removed the unused `Handler::is_empty_storage` method. Remove it from
   custom `Handler` implementations. `Backend::is_empty_storage` is unchanged and is
   still used for contract creation collision checks.
-- **Breaking:** `GasCost` is now non-exhaustive. `GasCost::Call::new_account_charged`
-  replaces `target_exists`: set it when the new-account surcharge is due, not when the
-  target exists. `CALL` pricing records `ExternalOperation::IsEmpty` and queries the
+- **Breaking:** `GasCost::Call::new_account_charged` replaces `target_exists`: set it
+  when the new-account surcharge is due, not when the target exists.
+  `CALL` pricing records `ExternalOperation::IsEmpty` and queries the
   target only when its status can affect that surcharge. `CALLCODE`, `DELEGATECALL`,
   and `STATICCALL` no longer carry `target_exists` or record `IsEmpty` during pricing.
   Ethereum gas charges are unchanged.
