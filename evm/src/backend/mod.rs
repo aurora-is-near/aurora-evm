@@ -193,11 +193,14 @@ pub trait Backend {
     /// Origin.
     fn origin(&self) -> H160;
     /// Returns the hash at the absolute block height `number` for `BLOCKHASH`.
-    /// Return zero outside the 256 blocks preceding the current block
-    /// ([Yellow Paper, Appendix H, opcode 0x40](https://ethereum.github.io/yellowpaper/paper.pdf)).
+    /// Implementations must return zero unless `number` is one of the 256 blocks preceding
+    /// the current block. The interpreter does not enforce this window.
+    ///
+    /// See the [Yellow Paper, Appendix H, opcode 0x40][blockhash].
     ///
     /// [EIP-2935: Serve historical block hashes from state][eip-2935] does not extend this window.
     ///
+    /// [blockhash]: https://ethereum.github.io/yellowpaper/paper.pdf
     /// [eip-2935]: https://eips.ethereum.org/EIPS/eip-2935
     fn block_hash(&self, number: U256) -> H256;
     /// Environmental block number.
@@ -211,8 +214,9 @@ pub trait Backend {
     /// Supply `prev_randao` from the Merge onward. For proof-of-work blocks, return
     /// `None` so opcode `0x44` reads [`Self::block_difficulty`] instead.
     ///
-    /// [EIP-4399](https://eips.ethereum.org/EIPS/eip-4399): Supplant `DIFFICULTY` opcode
-    /// with `PREVRANDAO`.
+    /// [EIP-4399: Supplant DIFFICULTY opcode with PREVRANDAO][eip-4399]
+    ///
+    /// [eip-4399]: https://eips.ethereum.org/EIPS/eip-4399
     fn block_randomness(&self) -> Option<H256>;
     /// Environmental block gas limit.
     fn block_gas_limit(&self) -> U256;

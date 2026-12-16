@@ -39,8 +39,9 @@ pub struct MemoryVicinity {
     pub block_base_fee_per_gas: U256,
     /// The block's `prev_randao` from the Merge onward; `None` selects proof-of-work difficulty.
     ///
-    /// [EIP-4399](https://eips.ethereum.org/EIPS/eip-4399): Supplant `DIFFICULTY` opcode
-    /// with `PREVRANDAO`.
+    /// [EIP-4399: Supplant DIFFICULTY opcode with PREVRANDAO][eip-4399]
+    ///
+    /// [eip-4399]: https://eips.ethereum.org/EIPS/eip-4399
     pub block_randomness: Option<H256>,
     /// The block's blob base fee, required from Cancun even for transactions without blobs.
     ///
