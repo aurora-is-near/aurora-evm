@@ -13,6 +13,12 @@ pub enum Control<H: Handler> {
     Exit(ExitReason),
 }
 
+impl<H: Handler> From<ExitReason> for Control<H> {
+    fn from(reason: ExitReason) -> Self {
+        Self::Exit(reason)
+    }
+}
+
 fn handle_other<H: Handler>(state: &mut Runtime, opcode: Opcode, handler: &mut H) -> Control<H> {
     match handler.other(opcode, &mut state.machine) {
         Ok(()) => Control::Continue,
