@@ -148,6 +148,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of allowing the frame to succeed at end of code with a failed gasometer.
   As an additional safeguard, bytecode and precompile exits reject success or revert
   with a failed gasometer; a successful frame with exactly zero gas remaining is still valid.
+- With `tracing`, `transact_call` now emits `Exit` after `TransactCall` if the sender nonce
+  is exhausted, incrementing it fails, or EIP-7702 authorization processing returns an error.
+  `transact_create2` no longer emits a stray `Exit` for oversized initcode rejected before
+  `TransactCreate2`. Execution results, gas charges and state changes are unchanged.
 - Precompile subcalls with no explicit gas limit now forward the available gas on Frontier
   and other pre-EIP-150 configurations instead of failing as if `u64::MAX` were requested.
   Explicit limits still undergo the fork's existing affordability check.

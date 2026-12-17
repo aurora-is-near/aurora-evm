@@ -733,7 +733,9 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         if let Some(limit) = self.config.max_initcode_size {
             if init_code.len() > limit {
                 self.state.metadata_mut().gasometer.fail();
-                return emit_exit!(ExitError::CreateContractLimit.into(), Vec::new());
+                // No transaction start was emitted: deriving its address would hash
+                // rejected initcode. Do not send an unmatched Exit.
+                return (ExitError::CreateContractLimit.into(), Vec::new());
             }
         }
 
@@ -799,7 +801,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         });
 
         if self.nonce(caller) >= U64_MAX {
-            return (ExitError::MaxNonce.into(), Vec::new());
+            return emit_exit!(ExitError::MaxNonce.into(), Vec::new());
         }
 
         let transaction_cost =
@@ -811,14 +813,14 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         }
 
         if let Err(e) = self.state.inc_nonce(caller) {
-            return (e.into(), Vec::new());
+            return emit_exit!(e.into(), Vec::new());
         }
 
         self.warm_addresses_and_storage(caller, address, access_list);
         // EIP-7702. authorized accounts
         // NOTE: it must be after `inc_nonce`
         if let Err(e) = self.authorized_accounts(authorization_list) {
-            return (e.into(), Vec::new());
+            return emit_exit!(e.into(), Vec::new());
         }
 
         let context = Context {
