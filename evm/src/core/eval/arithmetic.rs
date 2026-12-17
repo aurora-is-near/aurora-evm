@@ -37,7 +37,7 @@ pub fn srem(op1: U256, op2: U256) -> U256 {
     } else {
         let op1: I256 = op1.into();
         let op2: I256 = op2.into();
-        let ret = op1.rem(op2);
+        let ret = op1.rem_nonzero(op2);
         ret.into()
     }
 }
@@ -122,8 +122,30 @@ pub fn signextend(op1: U256, op2: U256) -> U256 {
 
 #[cfg(test)]
 mod tests {
-    use super::{signextend, U256};
+    use super::{sdiv, signextend, srem, U256};
     use crate::utils::{U256_ONE, U256_VALUE_32, U256_ZERO};
+
+    #[test]
+    fn signed_division_truncates_toward_zero_and_remainder_follows_the_dividend() {
+        let seven = U256::from(7);
+        let three = U256::from(3);
+        let two = U256::from(2);
+        let minus_seven = U256::MAX - 6;
+        let minus_three = U256::MAX - 2;
+        let minus_two = U256::MAX - 1;
+
+        for (dividend, divisor, quotient, remainder) in [
+            (seven, three, two, U256_ONE),
+            (seven, minus_three, minus_two, U256_ONE),
+            (minus_seven, three, minus_two, U256::MAX),
+            (minus_seven, minus_three, two, U256::MAX),
+            (minus_seven, U256_ZERO, U256_ZERO, U256_ZERO),
+            (U256::from(100), two, U256::from(50), U256_ZERO),
+        ] {
+            assert_eq!(sdiv(dividend, divisor), quotient);
+            assert_eq!(srem(dividend, divisor), remainder);
+        }
+    }
 
     /// Test to ensure new (optimized) `signextend` implementation is equivalent to the previous
     /// implementation.
