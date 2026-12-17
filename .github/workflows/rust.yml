@@ -175,10 +175,42 @@ jobs:
           echo "CARGO_BUILD_TARGET=i686-unknown-linux-gnu" >> "$GITHUB_ENV"
 
       - name: Download Ethereum spec tests fixtures
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          curl -L ${{ env.ETHEREUM_SPEC_TESTS_URL }} -o ethereum-spec-tests.tar.gz
+          curl --fail --location "$ETHEREUM_SPEC_TESTS_URL" -o ethereum-spec-tests.tar.gz
           mkdir ethereum-spec-tests
-          tar -xzf ethereum-spec-tests.tar.gz -C ethereum-spec-tests fixtures/state_tests
+          fixtures=(fixtures/state_tests)
+          if [[ "$ARCH" == '64-bit' ]]; then
+            fixtures+=(fixtures/blockchain_tests fixtures/.meta/index.json)
+          fi
+          tar -xzf ethereum-spec-tests.tar.gz -C ethereum-spec-tests "${fixtures[@]}"
+
+      - name: Check parsed blockchain fixtures against the EEST index
+        if: matrix.arch == '64-bit'
+        shell: bash
+        run: |
+          fixtures=ethereum-spec-tests/fixtures
+          expected="$RUNNER_TEMP/expected-fixtures.txt"
+          parsed="$RUNNER_TEMP/parsed-fixtures.txt"
+          actual="$RUNNER_TEMP/actual-fixtures.txt"
+          # Every `blockchain_test` entry of the index must be parsed exactly once, from the listed
+          # file and with the listed network. The index also lists other fixture formats.
+          jq -r '.test_cases[] | select(.format == "blockchain_test")
+            | "\(.json_path)::\(.id) [\(.fork)]"' "$fixtures/.meta/index.json" \
+            | LC_ALL=C sort > "$expected"
+          test -s "$expected"
+          # The same features as the next step, so that the binary is built only once.
+          cargo run -r -p aurora-evm-jsontests -F enable-slow-tests -- \
+            block "$fixtures/blockchain_tests" --verbose > "$parsed"
+          tail -n 5 "$parsed"
+          grep -F '.json::' "$parsed" | sed "s#^$fixtures/##" | LC_ALL=C sort > "$actual"
+          if ! diff -u "$expected" "$actual" > "$RUNNER_TEMP/fixtures.diff"; then
+            head -n 200 "$RUNNER_TEMP/fixtures.diff"
+            echo "::error::Parsed blockchain fixtures differ from the EEST index."
+            exit 1
+          fi
 
       - name: Run legacy Ethereum state tests
         run: |
