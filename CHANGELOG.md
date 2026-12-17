@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** Removed the unused `Handler::is_empty_storage` method. Remove it from
+  custom `Handler` implementations. `Backend::is_empty_storage` is unchanged and is
+  still used for contract creation collision checks.
 - **Breaking:** `GasCost` is now non-exhaustive. `GasCost::Call::new_account_charged`
   replaces `target_exists`: set it when the new-account surcharge is due, not when the
   target exists. `CALL` pricing records `ExternalOperation::IsEmpty` and queries the
@@ -96,6 +99,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   maps, keyed by shared code allocation rather than account address.
 - **Breaking:** `StackExecutor` holds single-threaded `Rc` handles and no longer
   implements `Send` or `Sync`, even when its state and precompiles do.
+- EIP-7702 authorization processing uses the authority's already-read code, balance and
+  nonce to decide the refund. In the in-memory state this avoids a second `Backend::basic`
+  lookup and a conditional `Backend::has_code` lookup when the authority is not yet journaled.
 
 ### Removed
 
@@ -107,6 +113,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `MemoryBackend` no longer treats explicitly stored zero values as occupied storage.
+  Zero-only storage can no longer cause a false CREATE or CREATE2 collision.
 - If resuming a parent after CALL or CREATE fails, the executor now closes that frame
   through the normal exit path instead of returning with frames still open. Fatal subcalls
   discard all affected frames; a precompile cannot turn them into success, revert, or
@@ -146,6 +154,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Gasometer::record_cost` compares the charge with the remaining gas rather than adding it
   to gas already used. Excessive charges return `OutOfGas` and fail the gasometer instead of
   overflowing in debug builds or wrapping in release builds, including after a prior failure.
+- `Gasometer::record_dynamic_cost` debits the memory and opcode cost from the gas still
+  available instead of adding them to the gas already used. A charge whose total does not fit
+  in `u64` returns `OutOfGas` and fails the gasometer. Before, with a gas limit of `u64::MAX`
+  such a charge could be accepted and overflow the gas used, panicking in debug builds and
+  wrapping in release builds; once the frame had paid for memory, the error was returned but
+  the gasometer kept reporting gas and accepting later charges.
 - With the `tracing` feature, a `CREATE` or `CREATE2` whose creator nonce is `2^64 - 1` emits
   its `Create` event before the `Exit` event of the `MaxNonce` failure, as creations failing the
   depth or balance check do. Before, that `Exit` had no matching `Create`, so a tracer pairing
