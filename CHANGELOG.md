@@ -19,9 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** Removed the unused `Handler::is_empty_storage` method. Remove it from
   custom `Handler` implementations. `Backend::is_empty_storage` is unchanged and is
   still used for contract creation collision checks.
-- **Breaking:** `GasCost` is now non-exhaustive. `GasCost::Call::new_account_charged`
-  replaces `target_exists`: set it when the new-account surcharge is due, not when the
-  target exists. `CALL` pricing records `ExternalOperation::IsEmpty` and queries the
+- **Breaking:** `GasCost::Call::new_account_charged` replaces `target_exists`: set it
+  when the new-account surcharge is due, not when the target exists.
+  `CALL` pricing records `ExternalOperation::IsEmpty` and queries the
   target only when its status can affect that surcharge. `CALLCODE`, `DELEGATECALL`,
   and `STATICCALL` no longer carry `target_exists` or record `IsEmpty` during pricing.
   Ethereum gas charges are unchanged.
@@ -119,6 +119,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through the normal exit path instead of returning with frames still open. Fatal subcalls
   discard all affected frames; a precompile cannot turn them into success, revert, or
   a normal CALL failure.
+- `MemoryBackend::block_hash` now enforces the 256-block `BLOCKHASH` window even when
+  `MemoryVicinity::block_hashes` contains a longer history. Index 0 is the parent;
+  the 256th ancestor is available, and older queries return zero.
 - Restore `with-codec` builds: SCALE index 15 remains `InvalidCode`, 16 remains
   `CreateContractStartingWithEF`, and `UsizeOverflow` uses the distinct index 17.
 - Direct `Gasometer::record_stipend` calls cannot return more gas than was charged: the excess
@@ -129,6 +132,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of reading past the cap or reaching a fatal write error. CALL output ranges are checked
   before child entry; return-data copy failures are not ordinary call failures.
   Default presets remain uncapped.
+- `Memory::get` now reserves the output once, avoiding reallocation when a read spans
+  stored bytes and an unwritten tail. It does not add the requested offset and length;
+  the output length must still fit in a host allocation. Unwritten bytes remain zero,
+  and `RETURN` and `REVERT` produce the same data at the same gas cost.
 - Committing a child that touches an account no longer discards a parent storage reset
   or exposes pre-reset slots to later reads and SSTORE pricing.
 - Static calls with custom pre-EIP-161 account-existence rules no longer materialize
@@ -141,6 +148,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when code-deposit gas is insufficient. EIP-2 configurations still fail creation.
 - Code-deposit cost overflow now fails the gasometer with `OutOfGas` instead of
   overflowing or wrapping the charge in the public `Gasometer::record_deposit` method.
+- A creation that cannot set the nonce of the new account closes its frame as failed
+  instead of returning with the frame still open. Before, the caller went on running on the
+  child's gas meter and journal, and exporting the state at the end panicked. The gas
+  allocated to the creation is consumed; the creator's nonce increment is kept.
+- `Handler::create` may finish a creation immediately with a revert or a fatal exit: debug
+  builds no longer panic on them. An immediate success is still rejected in debug builds,
+  because only a trap can deliver the created address.
+- `Runtime::finish_create` keeps return data only for a revert (EIP-211). Data passed with
+  an error or a success no longer reaches `RETURNDATASIZE` and `RETURNDATACOPY`.
+  `StackExecutor` never passed such data, so its results are unchanged.
 - **Breaking:** `Log` RLP encodes `data` as a byte string, not a list of bytes. The decoder
   requires exactly one complete log and rejects previously emitted list-form data and trailing bytes.
 - A final CREATE or CREATE2 exceeding the EIP-3860 initcode limit or unable to pay its
