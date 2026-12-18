@@ -129,6 +129,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of reading past the cap or reaching a fatal write error. CALL output ranges are checked
   before child entry; return-data copy failures are not ordinary call failures.
   Default presets remain uncapped.
+- `Memory::get` now reserves the output once, avoiding reallocation when a read spans
+  stored bytes and an unwritten tail. It does not add the requested offset and length;
+  the output length must still fit in a host allocation. Unwritten bytes remain zero,
+  and `RETURN` and `REVERT` produce the same data at the same gas cost.
 - Committing a child that touches an account no longer discards a parent storage reset
   or exposes pre-reset slots to later reads and SSTORE pricing.
 - Static calls with custom pre-EIP-161 account-existence rules no longer materialize
