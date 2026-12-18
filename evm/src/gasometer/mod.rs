@@ -1,13 +1,7 @@
 //! VM gasometer.
 
-#[cfg(not(feature = "std"))]
 pub mod prelude {
-    pub use alloc::vec::Vec;
-}
-
-#[cfg(feature = "std")]
-pub mod prelude {
-    pub use std::vec::Vec;
+    pub use crate::prelude::Vec;
 }
 
 #[cfg(feature = "tracing")]
@@ -51,22 +45,11 @@ pub(crate) use costs::{call_checks_account, code_deposit_cost};
 
 use crate::core::utils::U256_ZERO;
 use crate::core::{ExitError, Opcode, Stack};
+use crate::macros::try_or_fail;
 use crate::prelude::*;
 use crate::runtime::{Config, Handler};
 use core::cmp::max;
 use primitive_types::{H160, H256, U256};
-
-macro_rules! try_or_fail {
-    ( $inner:expr, $e:expr ) => {
-        match $e {
-            Ok(value) => value,
-            Err(e) => {
-                $inner = Err(e.clone());
-                return Err(e);
-            }
-        }
-    };
-}
 
 #[cfg(feature = "tracing")]
 /// A pre-change view of one live gasometer. Refunds do not increase its spendable balance.
@@ -259,7 +242,7 @@ impl<'config> Gasometer<'config> {
     #[inline]
     pub fn record_deposit(&mut self, len: usize) -> Result<(), ExitError> {
         self.inner.as_ref().map_err(Clone::clone)?;
-        let cost = try_or_fail!(self.inner, code_deposit_cost(len));
+        let cost = try_or_fail!(meter self.inner, code_deposit_cost(len));
         self.record_cost(cost)
     }
 
@@ -297,12 +280,12 @@ impl<'config> Gasometer<'config> {
             Err(err) => return Err(err.clone()),
         };
         let memory_gas = match memory_cost {
-            Some(memory_cost) => try_or_fail!(self.inner, inner.memory_gas(memory_cost)),
+            Some(memory_cost) => try_or_fail!(meter self.inner, inner.memory_gas(memory_cost)),
             None => inner.memory_gas,
         };
         // Memory gas never shrinks, so this is exactly the expansion the opcode would pay.
         let required = try_or_fail!(
-            self.inner,
+            meter self.inner,
             (memory_gas - inner.memory_gas)
                 .checked_add(gas)
                 .ok_or(ExitError::OutOfGas)
@@ -363,11 +346,11 @@ impl<'config> Gasometer<'config> {
                 prepared_gas
             }
             None => match memory {
-                Some(memory) => try_or_fail!(self.inner, inner_mut.memory_gas(memory)),
+                Some(memory) => try_or_fail!(meter self.inner, inner_mut.memory_gas(memory)),
                 None => inner_mut.memory_gas,
             },
         };
-        let gas_cost = try_or_fail!(self.inner, inner_mut.gas_cost(cost, gas));
+        let gas_cost = try_or_fail!(meter self.inner, inner_mut.gas_cost(cost, gas));
         let gas_refund = inner_mut.gas_refund(cost);
         let used_gas = inner_mut.used_gas;
 
@@ -389,7 +372,7 @@ impl<'config> Gasometer<'config> {
             self.inner = Err(ExitError::OutOfGas);
             return Err(ExitError::OutOfGas);
         };
-        try_or_fail!(self.inner, inner_mut.extra_check(cost, after_gas));
+        try_or_fail!(meter self.inner, inner_mut.extra_check(cost, after_gas));
 
         inner_mut.used_gas += gas_cost;
         inner_mut.memory_gas = memory_gas;

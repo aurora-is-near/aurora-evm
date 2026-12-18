@@ -59,6 +59,9 @@ jobs:
           CARGO_BUILD_WARNINGS: deny
         run: cargo check -p aurora-evm --no-default-features
 
+      - name: Test public prelude imports without std
+        run: cargo test -p aurora-evm --no-default-features --test prelude
+
       - name: Test SCALE wire compatibility without default features
         run: cargo test -p aurora-evm --no-default-features --features with-codec --test exit_error_codec
 

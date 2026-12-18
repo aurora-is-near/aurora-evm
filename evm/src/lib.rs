@@ -3,10 +3,9 @@
 #![forbid(unsafe_code, unused_variables)]
 #![cfg_attr(not(feature = "std"), no_std)]
 
-#[cfg(not(feature = "std"))]
 extern crate alloc;
 
-#[cfg(not(feature = "std"))]
+/// Shared imports available with and without the `std` feature.
 pub mod prelude {
     pub use alloc::{
         boxed::Box,
@@ -15,16 +14,6 @@ pub mod prelude {
         vec::Vec,
     };
     pub use core::cell::RefCell;
-}
-#[cfg(feature = "std")]
-pub mod prelude {
-
-    pub use std::{
-        cell::RefCell,
-        collections::{btree_map::Entry, BTreeMap, BTreeSet},
-        rc::Rc,
-        vec::Vec,
-    };
 }
 
 pub use core::*;

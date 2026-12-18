@@ -1,12 +1,7 @@
 //! Runtime layer for EVM.
 
-#[cfg(not(feature = "std"))]
 pub mod prelude {
-    pub use alloc::{rc::Rc, vec::Vec};
-}
-#[cfg(feature = "std")]
-pub mod prelude {
-    pub use std::{rc::Rc, vec::Vec};
+    pub use crate::prelude::{Rc, Vec};
 }
 
 #[cfg(feature = "tracing")]

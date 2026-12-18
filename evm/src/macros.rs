@@ -8,11 +8,26 @@ macro_rules! trace_op {
     ($($arg:tt)*) => {};
 }
 
+// All three paths evaluate the operation once. Only the gasometer retains the error.
 macro_rules! try_or_fail {
-    ( $e:expr ) => {
-        match $e {
-            Ok(v) => v,
-            Err(e) => return Control::Exit(e.into()),
+    ($result:expr) => {
+        $crate::macros::try_or_fail!($result, err => $crate::ExitReason::from(err).into())
+    };
+    (capture $result:expr) => {
+        $crate::macros::try_or_fail!($result, err => {
+            $crate::Capture::Exit((err.into(), $crate::prelude::Vec::new()))
+        })
+    };
+    (meter $inner:expr, $result:expr) => {
+        $crate::macros::try_or_fail!($result, err => {
+            $inner = Err(err.clone());
+            Err(err)
+        })
+    };
+    ($result:expr, $err:ident => $on_error:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err($err) => return $on_error,
         }
     };
 }
@@ -130,20 +145,21 @@ macro_rules! op3_u256_fn {
 }
 
 macro_rules! as_usize_or_fail {
+    // Memory operands use the same error as Stack::peek_usize during pricing.
+    // JUMP and JUMPI specify InvalidJump instead.
     ( $v:expr ) => {{
-        if $v > $crate::utils::USIZE_MAX {
-            return Control::Exit(ExitError::UsizeOverflow.into());
-        }
-
-        $v.as_usize()
+        $crate::macros::as_usize_or_fail!($v, $crate::ExitError::OutOfGas)
     }};
 
     ( $v:expr, $reason:expr ) => {{
-        if $v > $crate::utils::USIZE_MAX {
-            return Control::Exit($reason.into());
+        // Evaluate the operand once. Borrow it: copying the 256-bit value changes the
+        // generated code of the opcode handlers.
+        let value = &$v;
+        if *value > $crate::utils::USIZE_MAX {
+            return $crate::ExitReason::from($reason).into();
         }
 
-        $v.as_usize()
+        value.as_usize()
     }};
 }
 

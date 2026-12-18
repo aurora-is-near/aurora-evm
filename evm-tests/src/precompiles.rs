@@ -258,7 +258,10 @@ fn get_exit_error(exit_error: aurora_engine_precompiles::ExitError) -> ExitError
         aurora_engine_precompiles::ExitError::CreateEmpty => ExitError::CreateEmpty,
         aurora_engine_precompiles::ExitError::Other(msg) => ExitError::Other(msg),
         aurora_engine_precompiles::ExitError::MaxNonce => ExitError::MaxNonce,
-        aurora_engine_precompiles::ExitError::UsizeOverflow => ExitError::UsizeOverflow,
+        // The published precompiles still declare this variant, but none of them returns it.
+        aurora_engine_precompiles::ExitError::UsizeOverflow => {
+            ExitError::Other("UsizeOverflow".into())
+        }
         aurora_engine_precompiles::ExitError::CreateContractStartingWithEF => {
             ExitError::CreateContractStartingWithEF
         }

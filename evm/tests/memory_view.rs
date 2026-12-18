@@ -115,3 +115,67 @@ fn padded_snapshot_is_independent_of_later_writes() {
     assert_eq!(snapshot[0], 7);
     assert_eq!(memory.effective_data()[0], 8);
 }
+
+// Bypass pricing: the executor's earlier stack checks would mask the interpreter's error.
+fn unmetered_exit(opcode: Opcode, operands: &[U256]) -> ExitReason {
+    let mut machine = Machine::new(
+        Rc::new(vec![opcode.as_u8()]),
+        Rc::default(),
+        operands.len(),
+        usize::MAX,
+    );
+
+    for &operand in operands.iter().rev() {
+        machine.stack_mut().push(operand).unwrap();
+    }
+
+    let Err(Capture::Exit(reason)) = machine.step(&mut NoGas, &H160::zero()) else {
+        panic!("expected {opcode:?} to finish the frame");
+    };
+
+    assert_eq!(machine.memory().effective_len(), 0);
+
+    reason
+}
+
+#[test]
+fn unrepresentable_memory_operands_fail_as_out_of_gas_without_pricing() {
+    let max = U256::from(usize::MAX);
+    let above = max + U256::one();
+    let zero = U256::zero();
+    let one = U256::one();
+    let out_of_gas = ExitReason::Error(ExitError::OutOfGas);
+
+    assert_eq!(unmetered_exit(Opcode::MLOAD, &[above]), out_of_gas);
+    assert_eq!(unmetered_exit(Opcode::MSTORE, &[above, zero]), out_of_gas);
+    assert_eq!(unmetered_exit(Opcode::MSTORE8, &[above, zero]), out_of_gas);
+    // The offset itself fits. It is the end of the range that overflows.
+    assert_eq!(
+        unmetered_exit(Opcode::MLOAD, &[max]),
+        ExitReason::Error(ExitError::InvalidRange)
+    );
+
+    for opcode in [Opcode::CODECOPY, Opcode::CALLDATACOPY] {
+        assert_eq!(unmetered_exit(opcode, &[above, zero, one]), out_of_gas);
+        assert_eq!(unmetered_exit(opcode, &[zero, zero, above]), out_of_gas);
+        assert!(unmetered_exit(opcode, &[above, zero, zero]).is_succeed());
+    }
+
+    for opcode in [Opcode::RETURN, Opcode::REVERT] {
+        assert_eq!(unmetered_exit(opcode, &[above, one]), out_of_gas);
+        assert_eq!(unmetered_exit(opcode, &[zero, above]), out_of_gas);
+    }
+}
+
+#[test]
+fn oversized_jump_destinations_are_invalid_only_for_taken_jumps() {
+    let above = U256::from(usize::MAX) + U256::one();
+    let invalid = ExitReason::Error(ExitError::InvalidJump);
+
+    assert_eq!(unmetered_exit(Opcode::JUMP, &[above]), invalid);
+    assert_eq!(
+        unmetered_exit(Opcode::JUMPI, &[above, U256::one()]),
+        invalid
+    );
+    assert!(unmetered_exit(Opcode::JUMPI, &[above, U256::zero()]).is_succeed());
+}

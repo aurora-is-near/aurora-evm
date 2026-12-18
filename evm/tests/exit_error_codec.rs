@@ -24,7 +24,6 @@ fn exit_errors_keep_their_distinct_wire_tags_and_payloads() {
         (ExitError::MaxNonce, &[14]),
         (ExitError::InvalidCode(Opcode::INVALID), &[15, 0xfe]),
         (ExitError::CreateContractStartingWithEF, &[16]),
-        (ExitError::UsizeOverflow, &[17]),
     ];
     let TypeDef::Variant(errors) = ExitError::type_info().type_def else {
         panic!("ExitError must be a SCALE enum");
@@ -44,6 +43,8 @@ fn exit_errors_keep_their_distinct_wire_tags_and_payloads() {
         assert_eq!(ExitError::decode_all(&mut &bytes[..]).as_ref(), Ok(error));
     }
 
-    // A lone tag 15 is a truncated InvalidCode, not an alternative tag for UsizeOverflow.
+    // A lone tag 15 is a truncated InvalidCode. The removed UsizeOverflow leaves no tag
+    // behind: 16 is the last one.
     assert!(ExitError::decode_all(&mut &[15][..]).is_err());
+    assert!(ExitError::decode_all(&mut &[17][..]).is_err());
 }

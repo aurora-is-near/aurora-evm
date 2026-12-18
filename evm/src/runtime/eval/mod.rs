@@ -13,6 +13,12 @@ pub enum Control<H: Handler> {
     Exit(ExitReason),
 }
 
+impl<H: Handler> From<ExitReason> for Control<H> {
+    fn from(reason: ExitReason) -> Self {
+        Self::Exit(reason)
+    }
+}
+
 fn handle_other<H: Handler>(state: &mut Runtime, opcode: Opcode, handler: &mut H) -> Control<H> {
     match handler.other(opcode, &mut state.machine) {
         Ok(()) => Control::Continue,
@@ -137,18 +143,48 @@ pub fn finish_call(
 
 #[cfg(test)]
 mod tests {
-    use super::finish_call;
+    use super::{finish_call, system, Control};
+    use crate::backend::MemoryBackend;
+    use crate::executor::stack::{MemoryStackState, StackExecutor};
     use crate::prelude::Rc;
-    use crate::{Context, ExitFatal, ExitReason, ExitRevert, ExitSucceed, Runtime};
+    use crate::{Context, ExitError, ExitFatal, ExitReason, ExitRevert, ExitSucceed, Runtime};
     use primitive_types::{H160, U256};
 
-    fn assert_copy_failure_before_status(reason: ExitReason) {
+    fn runtime(stack_limit: usize) -> Runtime {
         let context = Context {
             address: H160::zero(),
             caller: H160::zero(),
             apparent_value: U256::zero(),
         };
-        let mut runtime = Runtime::new(Rc::default(), Rc::default(), context, 1, 32);
+        Runtime::new(Rc::default(), Rc::default(), context, stack_limit, 32)
+    }
+
+    #[test]
+    fn unmetered_returndatacopy_distinguishes_memory_and_source_bounds() {
+        // Call the opcode directly so pricing cannot reject the operand first.
+        type Host<'a> = StackExecutor<'a, 'a, MemoryStackState<'a, 'a, MemoryBackend<'a>>, ()>;
+        let above = U256::from(usize::MAX) + U256::one();
+        let zero = U256::zero();
+        let one = U256::one();
+
+        for (dst, src, len, error) in [
+            (above, zero, one, ExitError::OutOfGas),
+            (zero, zero, above, ExitError::OutOfGas),
+            (above, above, zero, ExitError::OutOfOffset),
+            (zero, above, one, ExitError::OutOfOffset),
+        ] {
+            let mut runtime = runtime(3);
+            runtime.machine.stack_mut().push(len).unwrap();
+            runtime.machine.stack_mut().push(src).unwrap();
+            runtime.machine.stack_mut().push(dst).unwrap();
+            let result = system::returndatacopy::<Host>(&mut runtime);
+
+            assert!(matches!(result, Control::Exit(ExitReason::Error(e)) if e == error));
+        }
+    }
+
+    fn assert_copy_failure_before_status(reason: ExitReason) {
+        let mut runtime = runtime(1);
 
         // Bypass CALL's range check: one output byte at offset 32 exceeds the caller's cap.
         let result = finish_call(&mut runtime, 1, 32, reason, [0xab].into());

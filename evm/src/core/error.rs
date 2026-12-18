@@ -167,10 +167,6 @@ pub enum ExitError {
 
     #[cfg_attr(feature = "with-codec", codec(index = 16))]
     CreateContractStartingWithEF,
-
-    /// `usize` casting overflow
-    #[cfg_attr(feature = "with-codec", codec(index = 17))]
-    UsizeOverflow,
 }
 
 impl From<ExitError> for ExitReason {

@@ -1,12 +1,8 @@
 //! Core layer for EVM.
 
-#[cfg(not(feature = "std"))]
 pub mod prelude {
-    pub use alloc::{borrow::Cow, rc::Rc, vec, vec::Vec};
-}
-#[cfg(feature = "std")]
-pub mod prelude {
-    pub use std::{borrow::Cow, rc::Rc, vec::Vec};
+    pub use crate::prelude::{Rc, Vec};
+    pub use alloc::{borrow::Cow, vec};
 }
 
 mod code_analysis;

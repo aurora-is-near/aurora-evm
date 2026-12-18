@@ -6,6 +6,7 @@ use crate::executor::stack::precompile::{
 };
 use crate::executor::stack::tagged_runtime::{RuntimeKind, TaggedRuntime};
 use crate::gasometer::{self, Gasometer, StorageTarget};
+use crate::macros::try_or_fail;
 use crate::maybe_borrowed::MaybeBorrowed;
 use crate::prelude::*;
 use crate::runtime::Resolve;
@@ -36,14 +37,6 @@ macro_rules! emit_exit {
         });
         (reason, return_value)
     }};
-}
-macro_rules! try_or_fail {
-    ( $e:expr ) => {
-        match $e {
-            Ok(v) => v,
-            Err(e) => return Capture::Exit((e.into(), Vec::new())),
-        }
-    };
 }
 
 const DEFAULT_CALL_STACK_CAPACITY: usize = 4;
@@ -1173,7 +1166,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             .metadata_mut()
             .access_addresses([caller, address].iter().copied());
 
-        let gas_limit = try_or_fail!(self.calc_gas_limit_and_record(target_gas, take_l64));
+        let gas_limit = try_or_fail!(capture self.calc_gas_limit_and_record(target_gas, take_l64));
 
         // Setup failures consume the allocation before a child substate exists.
         let failed_setup = |error: ExitError| {
@@ -1198,7 +1191,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         // Check nonce and increment it for created address after  entering substate
         if self.config.create_increase_nonce {
-            try_or_fail!(self.state.inc_nonce(address));
+            try_or_fail!(capture self.state.inc_nonce(address));
         }
 
         // Transfer funds if needed
@@ -1260,7 +1253,8 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             context: &context,
         });
 
-        let mut gas_limit = try_or_fail!(self.calc_gas_limit_and_record(target_gas, take_l64));
+        let mut gas_limit =
+            try_or_fail!(capture self.calc_gas_limit_and_record(target_gas, take_l64));
 
         if let Some(transfer) = transfer.as_ref() {
             if take_stipend && transfer.value != U256_ZERO {

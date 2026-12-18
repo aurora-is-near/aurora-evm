@@ -183,21 +183,22 @@ pub fn returndatasize<H: Handler>(runtime: &mut Runtime) -> Control<H> {
     Control::Continue
 }
 
+/// Copies bytes from the return data buffer into memory (EIP-211: `RETURNDATACOPY`).
+///
+/// The entire source range must fit in the buffer. A zero-length copy may start
+/// exactly at the end of the buffer, but not beyond it.
 pub fn returndatacopy<H: Handler>(runtime: &mut Runtime) -> Control<H> {
     pop_u256!(runtime.machine, memory_offset, data_offset, len);
 
-    // If `len` is zero then nothing happens to the memory, regardless
-    // of the value of `memory_offset`. In particular, the value taken
-    // from the stack might be larger than `usize::MAX`, hence why the
-    // `as_usize` cast is not always safe. But because the value does
-    // not matter when `len == 0` we can safely set it equal to zero instead.
+    // A zero-length copy neither expands nor writes memory. Use zero instead of
+    // converting a destination that may exceed `usize::MAX`. We cannot return
+    // early: the source bounds check below still applies.
     let memory_offset = if len == U256_ZERO {
         0
     } else {
-        // SAFETY: this cast is safe because if `len > 0` then gas cost of memory
-        // would have already been taken into account at this point. It is impossible
-        // to have a memory offset greater than `usize::MAX` for any gas limit less
-        // than `u64::MAX` (and gas limits higher than this are disallowed in general).
+        // StackExecutor already checks non-empty ranges during gas pricing.
+        // A custom handler can skip pricing, so check that the offset fits
+        // before calling `as_usize` and report `OutOfGas` if it does not.
         as_usize_or_fail!(memory_offset)
     };
     let len = as_usize_or_fail!(len);
@@ -334,9 +335,9 @@ pub fn mcopy<H: Handler>(runtime: &mut Runtime, _handler: &mut H) -> Control<H> 
     if len == U256_ZERO {
         return Control::Continue;
     }
-    let len = as_usize_or_fail!(len, ExitError::OutOfGas);
-    let dst = as_usize_or_fail!(dst, ExitError::OutOfGas);
-    let src = as_usize_or_fail!(src, ExitError::OutOfGas);
+    let len = as_usize_or_fail!(len);
+    let dst = as_usize_or_fail!(dst);
+    let src = as_usize_or_fail!(src);
 
     try_or_fail!(runtime
         .machine
