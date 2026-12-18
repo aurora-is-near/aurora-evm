@@ -125,6 +125,12 @@ fn pricing_errors_close_the_fetched_opcode() {
             100,
             ExitError::InvalidCode(Opcode::PUSH0),
         ),
+        (
+            Config::prague(),
+            Opcode::INVALID,
+            100,
+            ExitError::DesignatedInvalid,
+        ),
     ] {
         let (reason, steps) = trace(
             &config,

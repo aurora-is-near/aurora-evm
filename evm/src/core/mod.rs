@@ -189,3 +189,8 @@ impl Machine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    mod performance;
+}
