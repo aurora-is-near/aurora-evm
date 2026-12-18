@@ -73,7 +73,12 @@ pub fn finish_create(
     address: Option<H160>,
     return_data: Vec<u8>,
 ) -> Result<(), ExitReason> {
-    runtime.return_data_buffer = return_data;
+    // EIP-211: a creation exposes only the revert payload, never installed code.
+    runtime.return_data_buffer = if reason.is_revert() {
+        return_data
+    } else {
+        Vec::new()
+    };
     let create_address: H256 = address.map_or_default(Into::into);
 
     match reason {
