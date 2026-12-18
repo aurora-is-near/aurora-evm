@@ -5,7 +5,7 @@ use crate::executor::stack::precompile::{
     PrecompileFailure, PrecompileHandle, PrecompileOutput, PrecompileSet,
 };
 use crate::executor::stack::tagged_runtime::{RuntimeKind, TaggedRuntime};
-use crate::gasometer::{self, Gasometer, StorageTarget};
+use crate::gasometer::{self, Gasometer};
 use crate::maybe_borrowed::MaybeBorrowed;
 use crate::prelude::*;
 use crate::runtime::Resolve;
@@ -13,7 +13,7 @@ use crate::{
     Capture, Config, Context, CreateScheme, ExitError, ExitReason, Handler, Opcode, Runtime,
     Transfer,
 };
-use core::{cmp::min, convert::Infallible};
+use core::cmp::min;
 use primitive_types::{H160, H256, U256};
 use sha3::{Digest, Keccak256};
 use smallvec::{smallvec, SmallVec};
@@ -371,17 +371,6 @@ pub trait StackState<'config>: Backend {
     fn record_external_operation(
         &mut self,
         #[allow(clippy::used_underscore_binding)] _op: crate::ExternalOperation,
-    ) -> Result<(), ExitError> {
-        Ok(())
-    }
-
-    /// # Errors
-    /// Return `ExitError`
-    fn record_external_dynamic_opcode_cost(
-        &mut self,
-        #[allow(clippy::used_underscore_binding)] _opcode: Opcode,
-        #[allow(clippy::used_underscore_binding)] _gas_cost: gasometer::GasCost,
-        #[allow(clippy::used_underscore_binding)] _target: StorageTarget,
     ) -> Result<(), ExitError> {
         Ok(())
     }
@@ -1589,9 +1578,7 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> Handler
     for StackExecutor<'config, '_, S, P>
 {
     type CreateInterrupt = StackExecutorCreateInterrupt<'static>;
-    type CreateFeedback = Infallible;
     type CallInterrupt = StackExecutorCallInterrupt<'static>;
-    type CallFeedback = Infallible;
 
     /// Get account balance
     /// NOTE: we don't need to cache it as by default it's `MemoryStackState` with cache flow

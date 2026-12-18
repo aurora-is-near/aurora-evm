@@ -1,13 +1,5 @@
-use primitive_types::{H160, U256};
-
-/// Operations for recording external costs
+/// Operations reported to the host for external cost accounting.
 pub enum ExternalOperation {
-    /// Reading basic account from storage. Fixed size.
-    AccountBasicRead,
-    /// Reading address code from storage. Dynamic size.
-    AddressCodeRead(H160),
-    /// Basic check for account emptiness. Fixed size.
+    /// Account existence check during CALL or SELFDESTRUCT pricing.
     IsEmpty,
-    /// Writing to storage (Number of bytes written).
-    Write(U256),
 }

@@ -18,12 +18,8 @@ pub struct Transfer {
 pub trait Handler {
     /// Type of `CREATE` interrupt.
     type CreateInterrupt;
-    /// Feedback value for `CREATE` interrupt.
-    type CreateFeedback;
     /// Type of `CALL` interrupt.
     type CallInterrupt;
-    /// Feedback value of `CALL` interrupt.
-    type CallFeedback;
 
     /// Get balance of address.
     fn balance(&self, address: H160) -> U256;
@@ -104,16 +100,6 @@ pub trait Handler {
         init_code: Vec<u8>,
         target_gas: Option<u64>,
     ) -> Capture<(ExitReason, Vec<u8>), Self::CreateInterrupt>;
-    /// Feed in create feedback.
-    ///
-    /// # Errors
-    /// Return `ExitError`
-    fn create_feedback(
-        &mut self,
-        #[allow(clippy::used_underscore_binding)] _feedback: Self::CreateFeedback,
-    ) -> Result<(), ExitError> {
-        Ok(())
-    }
     /// Invoke a call operation.
     fn call(
         &mut self,
@@ -124,16 +110,6 @@ pub trait Handler {
         is_static: bool,
         context: Context,
     ) -> Capture<(ExitReason, Vec<u8>), Self::CallInterrupt>;
-    /// Feed in call feedback.
-    ///
-    /// # Errors
-    /// Return `ExitError`
-    fn call_feedback(
-        &mut self,
-        #[allow(clippy::used_underscore_binding)] _feedback: Self::CallFeedback,
-    ) -> Result<(), ExitError> {
-        Ok(())
-    }
     /// Handle other unknown external opcodes.
     ///
     /// # Errors

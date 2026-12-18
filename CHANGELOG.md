@@ -102,9 +102,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - EIP-7702 authorization processing uses the authority's already-read code, balance and
   nonce to decide the refund. In the in-memory state this avoids a second `Backend::basic`
   lookup and a conditional `Backend::has_code` lookup when the authority is not yet journaled.
+- **Breaking:** `StackExecutor` reports `ExitError::DesignatedInvalid` for the designated
+  invalid opcode `INVALID` (`0xfe`), where `ExitError::InvalidCode(Opcode::INVALID)` was
+  reported before. `Gasometer::gas_cost` and `Gasometer::record_dynamic_cost` return the
+  same error for `GasCost::Invalid(Opcode::INVALID)`. Unassigned opcodes and opcodes
+  disabled by the configuration still fail with `InvalidCode`. All remaining gas is
+  consumed either way, and with `tracing` the same events are emitted; only the reported
+  error differs. Callers that match `InvalidCode(Opcode(0xfe))` must match
+  `DesignatedInvalid` instead.
+- The dynamic gas of `SHA3`, `CALLDATACOPY`, `CODECOPY`, `RETURNDATACOPY`, `MCOPY`,
+  `EXTCODECOPY`, `CREATE2`, `LOG0` to `LOG4` and `EXP` is computed in 64-bit arithmetic.
+  Byte lengths are rounded up to 32-byte words with a shift instead of 256-bit divisions.
+  Charges and `OutOfGas` conditions are unchanged.
 
 ### Removed
 
+- **Breaking:** Removed the associated types `Handler::CallFeedback` and
+  `Handler::CreateFeedback` and the methods `Handler::call_feedback` and
+  `Handler::create_feedback`. Nothing called them. Remove all four from `Handler`
+  implementations; an implementation that still declares them no longer compiles.
+  Interrupts are still resumed with `Runtime::finish_call` and `Runtime::finish_create`.
+- **Breaking:** Removed `ExternalOperation::AccountBasicRead`,
+  `ExternalOperation::AddressCodeRead` and `ExternalOperation::Write`, which were never
+  recorded. Remove their match arms. `ExternalOperation::IsEmpty` is the only variant
+  left: `StackState::record_external_operation` still receives it for the account
+  existence check that prices `CALL` and `SELFDESTRUCT`.
+- **Breaking:** Removed `StackState::record_external_dynamic_opcode_cost` and its
+  parameter type `gasometer::StorageTarget`. The executor never called the hook. Remove
+  overrides and imports. `record_external_operation`, `record_external_cost` and
+  `refund_external_cost` are unchanged.
+- **Breaking:** Removed the `Opcode` constants of the EOF proposal, which this EVM never
+  executed: `DATALOAD` (`0xd0`), `DATALOADN` (`0xd1`), `DATASIZE` (`0xd2`), `DATACOPY`
+  (`0xd3`), `RJUMP` (`0xe0`), `RJUMPI` (`0xe1`), `RJUMPV` (`0xe2`), `CALLF` (`0xe3`),
+  `RETF` (`0xe4`), `JUMPF` (`0xe5`), `DUPN` (`0xe6`), `SWAPN` (`0xe7`), `EXCHANGE`
+  (`0xe8`), `EOFCREATE` (`0xec`), `RETURNCONTRACT` (`0xee`), `RETURNDATALOAD` (`0xf7`),
+  `EXTCALL` (`0xf8`), `EXTDELEGATECALL` (`0xf9`) and `EXTSTATICCALL` (`0xfb`). Use
+  `Opcode(byte)` to name these bytes. Executing them still fails with
+  `ExitError::InvalidCode`. `Display` now prints `UNKNOWN` for `0xf7`, `0xf8`, `0xf9`
+  and `0xfb`, as it already did for the other fifteen.
+- **Breaking:** The crate-root module `aurora_evm::maybe_borrowed` is now private, so
+  `aurora_evm::maybe_borrowed::MaybeBorrowed` is no longer exported. No public signature
+  uses the type. Callers that used it on their own need their own owned-or-borrowed
+  wrapper.
 - **Breaking:** Removed `Handler::authority_code`. Custom handlers should remove this
   method from their trait implementation; `get_authority_target` is unchanged.
 - The public `gasometer::dynamic_opcode_cost`. Pricing a dynamic opcode now includes the

@@ -237,38 +237,6 @@ impl Opcode {
     pub const LOG3: Opcode = Opcode(0xa3);
     pub const LOG4: Opcode = Opcode(0xa4);
 
-    pub const DATALOAD: Opcode = Opcode(0xd0);
-    pub const DATALOADN: Opcode = Opcode(0xd1);
-    pub const DATASIZE: Opcode = Opcode(0xd2);
-    pub const DATACOPY: Opcode = Opcode(0xd3);
-
-    /// `RJUMP` relative jump (EIP-4200)
-    pub const RJUMP: Opcode = Opcode(0xe0);
-    /// `RJUMPI` conditional relative jump (EIP-4200)
-    pub const RJUMPI: Opcode = Opcode(0xe1);
-    /// `RJUMPV` relative jump with  via jump table (EIP-4200)
-    pub const RJUMPV: Opcode = Opcode(0xe2);
-
-    /// `CALLF` call a function (EIP-4750)
-    pub const CALLF: Opcode = Opcode(0xe3);
-    /// `RETF` return from a function (EIP-4750)
-    pub const RETF: Opcode = Opcode(0xe4);
-
-    /// `JUMPF`  jumps to a code section without adding a new return stack frame (EIP-6206)
-    pub const JUMPF: Opcode = Opcode(0xe5);
-
-    /// `DUPN` EIP-663
-    pub const DUPN: Opcode = Opcode(0xe6);
-    /// `SWAPN` EIP-663
-    pub const SWAPN: Opcode = Opcode(0xe7);
-    /// `EXCHANGE` EIP-663
-    pub const EXCHANGE: Opcode = Opcode(0xe8);
-
-    /// `EOFCREATE` EIP-7620
-    pub const EOFCREATE: Opcode = Opcode(0xec);
-    /// `RETURNCONTRACT` EIP-7620
-    pub const RETURNCONTRACT: Opcode = Opcode(0xee);
-
     /// `CREATE`
     pub const CREATE: Opcode = Opcode(0xf0);
     /// `CALL`
@@ -282,16 +250,8 @@ impl Opcode {
     /// `CREATE2`
     pub const CREATE2: Opcode = Opcode(0xf5);
 
-    /// `RETURNDATALOAD` - EIP-7069
-    pub const RETURNDATALOAD: Opcode = Opcode(0xf7);
-    /// `EXTCALL` - EIP-7069
-    pub const EXTCALL: Opcode = Opcode(0xf8);
-    /// `EXTDELEGATECALL` - EIP-7069
-    pub const EXTDELEGATECALL: Opcode = Opcode(0xf9);
     /// `STATICCALL`
     pub const STATICCALL: Opcode = Opcode(0xfa);
-    /// `EXTSTATICCALL` - EIP-7069
-    pub const EXTSTATICCALL: Opcode = Opcode(0xfb);
 
     /// `REVERT`
     pub const REVERT: Opcode = Opcode(0xfd);
@@ -481,12 +441,24 @@ impl Display for Opcode {
             Self::STATICCALL => "STATICCALL",
             Self::SELFDESTRUCT => "SELFDESTRUCT",
             Self::CHAINID => "CHAINID",
-            Self::EXTSTATICCALL => "EXTSTATICCALL",
-            Self::EXTCALL => "EXTCALL",
-            Self::EXTDELEGATECALL => "EXTDELEGATECALL",
-            Self::RETURNDATALOAD => "RETURNDATALOAD",
             _ => "UNKNOWN",
         };
         write!(f, "{name} [{}]", self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Opcode;
+
+    #[test]
+    fn unassigned_bytes_display_as_unknown() {
+        // Each range of bytes that the removed EOF constants named, and one byte never assigned.
+        for byte in [0x0c, 0xd0, 0xe0, 0xec, 0xee, 0xf7, 0xf8, 0xf9, 0xfb] {
+            assert_eq!(Opcode(byte).to_string(), format!("UNKNOWN [{byte}]"));
+        }
+
+        assert_eq!(Opcode::STATICCALL.to_string(), "STATICCALL [250]");
+        assert_eq!(Opcode::INVALID.to_string(), "INVALID [254]");
     }
 }

@@ -21,9 +21,7 @@ macro_rules! unused_handler_methods {
 }
 
 impl Handler for Probe {
-    type CallFeedback = ();
     type CallInterrupt = ();
-    type CreateFeedback = ();
     type CreateInterrupt = ();
 
     fn is_cold(&mut self, _: H160, _: Option<H256>) -> bool {
@@ -38,9 +36,9 @@ impl Handler for Probe {
     }
 
     fn record_external_operation(&mut self, op: ExternalOperation) -> Result<(), ExitError> {
-        assert!(matches!(op, ExternalOperation::IsEmpty));
-
+        let ExternalOperation::IsEmpty = op;
         self.events.borrow_mut().push("IsEmpty");
+
         if self.reject_hook {
             Err(ExitError::OutOfGas)
         } else {

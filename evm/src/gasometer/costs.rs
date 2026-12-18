@@ -1,4 +1,4 @@
-use crate::core::utils::{U256_ONE, U256_VALUE_32, U256_ZERO, U64_MAX};
+use crate::core::utils::{U256_ONE, U256_ZERO};
 use crate::core::ExitError;
 use crate::gasometer::consts;
 use crate::Config;
@@ -85,126 +85,68 @@ pub fn create_cost(len: U256, config: &Config) -> Result<u64, ExitError> {
     Ok(consts::G_CREATE + initcode_cost(len, config)?)
 }
 
+/// Round up without adding 31 to a possibly full-width EVM word.
+fn words_for_bytes(len: U256) -> U256 {
+    // A five-bit shift divides by 32 without a wide division; the low limb decides the remainder.
+    let words = len >> 5;
+    if len.low_u32().is_multiple_of(32) {
+        words
+    } else {
+        words + U256_ONE
+    }
+}
+
+/// All per-unit prices here are positive, so a count wider than u64 cannot fit the gas budget.
+fn linear_cost(base: u64, units: U256, price: u32) -> Result<u64, ExitError> {
+    u64::try_from(units)
+        .ok()
+        .and_then(|count| count.checked_mul(u64::from(price)))
+        .and_then(|cost| base.checked_add(cost))
+        .ok_or(ExitError::OutOfGas)
+}
+
 pub fn create2_cost(len: U256, config: &Config) -> Result<u64, ExitError> {
     let initcode = initcode_cost(len, config)?;
-    let base = U256::from(consts::G_CREATE);
-    // ceil(len / 32.0)
-    let sha_addup_base = len / U256_VALUE_32
-        + if len % U256_VALUE_32 == U256_ZERO {
-            U256_ZERO
-        } else {
-            U256_ONE
-        };
-    let sha_addup = U256::from(consts::G_SHA3WORD)
-        .checked_mul(sha_addup_base)
-        .ok_or(ExitError::OutOfGas)?;
-    let gas = base.checked_add(sha_addup).ok_or(ExitError::OutOfGas)?;
-
-    if gas > U64_MAX {
-        return Err(ExitError::OutOfGas);
-    }
-
-    gas.as_u64()
+    let hash_and_create = linear_cost(consts::G_CREATE, words_for_bytes(len), consts::G_SHA3WORD)?;
+    hash_and_create
         .checked_add(initcode)
         .ok_or(ExitError::OutOfGas)
 }
 
 pub fn exp_cost(power: U256, config: &Config) -> Result<u64, ExitError> {
-    if power == U256_ZERO {
-        Ok(u64::from(consts::G_EXP))
-    } else {
-        let gas = U256::from(consts::G_EXP)
-            .checked_add(
-                U256::from(config.gas_expbyte)
-                    .checked_mul(U256::from(super::utils::log2floor(power) / 8 + 1))
-                    .ok_or(ExitError::OutOfGas)?,
-            )
-            .ok_or(ExitError::OutOfGas)?;
-
-        if gas > U64_MAX {
-            return Err(ExitError::OutOfGas);
-        }
-
-        Ok(gas.as_u64())
-    }
+    // EXP charges per significant exponent byte. Zero has no significant bytes.
+    let bytes = (256 - power.leading_zeros()).div_ceil(8);
+    config
+        .gas_expbyte
+        .checked_mul(u64::from(bytes))
+        .and_then(|cost| cost.checked_add(u64::from(consts::G_EXP)))
+        .ok_or(ExitError::OutOfGas)
 }
 
 pub fn verylowcopy_cost(len: U256) -> Result<u64, ExitError> {
-    let wordd = len / U256_VALUE_32;
-    let is_wordr = (len % U256_VALUE_32) == U256_ZERO;
-
-    let gas = U256::from(consts::G_VERYLOW)
-        .checked_add(
-            U256::from(consts::G_COPY)
-                .checked_mul(if is_wordr { wordd } else { wordd + U256_ONE })
-                .ok_or(ExitError::OutOfGas)?,
-        )
-        .ok_or(ExitError::OutOfGas)?;
-
-    if gas > U64_MAX {
-        return Err(ExitError::OutOfGas);
-    }
-
-    Ok(gas.as_u64())
+    linear_cost(
+        u64::from(consts::G_VERYLOW),
+        words_for_bytes(len),
+        consts::G_COPY,
+    )
 }
 
 pub fn ext_codecopy_cost(len: U256, is_cold: bool, config: &Config) -> Result<u64, ExitError> {
-    let wordd = len / U256_VALUE_32;
-    let is_wordr = (len % U256_VALUE_32) == U256_ZERO;
-    let gas = U256::from(non_delegated_access_cost(
-        is_cold,
-        config.gas_ext_code,
-        config,
-    ))
-    .checked_add(
-        U256::from(consts::G_COPY)
-            .checked_mul(if is_wordr { wordd } else { wordd + U256_ONE })
-            .ok_or(ExitError::OutOfGas)?,
-    )
-    .ok_or(ExitError::OutOfGas)?;
-
-    if gas > U64_MAX {
-        return Err(ExitError::OutOfGas);
-    }
-
-    Ok(gas.as_u64())
+    let access_cost = non_delegated_access_cost(is_cold, config.gas_ext_code, config);
+    linear_cost(access_cost, words_for_bytes(len), consts::G_COPY)
 }
 
 pub fn log_cost(n: u8, len: U256) -> Result<u64, ExitError> {
-    let gas = U256::from(consts::G_LOG)
-        .checked_add(
-            U256::from(consts::G_LOGDATA)
-                .checked_mul(len)
-                .ok_or(ExitError::OutOfGas)?,
-        )
-        .ok_or(ExitError::OutOfGas)?
-        .checked_add(U256::from(consts::G_LOGTOPIC * u32::from(n)))
-        .ok_or(ExitError::OutOfGas)?;
-
-    if gas > U64_MAX {
-        return Err(ExitError::OutOfGas);
-    }
-
-    Ok(gas.as_u64())
+    let base_cost = consts::G_LOG + consts::G_LOGTOPIC * u32::from(n);
+    linear_cost(u64::from(base_cost), len, consts::G_LOGDATA)
 }
 
 pub fn sha3_cost(len: U256) -> Result<u64, ExitError> {
-    let wordd = len / U256_VALUE_32;
-    let is_wordr = (len % U256_VALUE_32) == U256_ZERO;
-
-    let gas = U256::from(consts::G_SHA3)
-        .checked_add(
-            U256::from(consts::G_SHA3WORD)
-                .checked_mul(if is_wordr { wordd } else { wordd + U256_ONE })
-                .ok_or(ExitError::OutOfGas)?,
-        )
-        .ok_or(ExitError::OutOfGas)?;
-
-    if gas > U64_MAX {
-        return Err(ExitError::OutOfGas);
-    }
-
-    Ok(gas.as_u64())
+    linear_cost(
+        u64::from(consts::G_SHA3),
+        words_for_bytes(len),
+        consts::G_SHA3WORD,
+    )
 }
 
 pub const fn sload_cost(is_cold: bool, config: &Config) -> u64 {
@@ -217,10 +159,6 @@ pub const fn sload_cost(is_cold: bool, config: &Config) -> u64 {
     } else {
         config.gas_sload
     }
-}
-
-pub const fn storage_read_warm(config: &Config) -> u64 {
-    config.gas_storage_read_warm
 }
 
 #[allow(clippy::collapsible_else_if)]
@@ -294,37 +232,41 @@ pub const fn call_checks_account(value: U256, config: &Config) -> bool {
     config.empty_considered_exists || !value.is_zero()
 }
 
-pub fn call_cost(
-    value: U256,
-    is_cold: bool,
-    delegated_designator_is_cold: Option<bool>,
-    new_account_charged: bool,
-    config: &Config,
-) -> Result<u64, ExitError> {
-    let transfer_cost = if value.is_zero() {
-        0
-    } else {
-        consts::G_CALLVALUE
-    };
-    let creation_cost = if new_account_charged {
-        consts::G_NEWACCOUNT
-    } else {
-        0
-    };
-    let cost = address_access_cost(
-        is_cold,
-        delegated_designator_is_cold,
-        config.gas_call,
-        config,
-    ) + u64::from(transfer_cost)
-        + u64::from(creation_cost);
+/// Inputs to the CALL-family charge, named to distinguish the independent surcharges.
+pub(super) struct CallCost {
+    pub target_is_cold: bool,
+    pub delegated_designator_is_cold: Option<bool>,
+    pub transfers_value: bool,
+    pub new_account_charged: bool,
+}
 
-    // Unused stipend returns to the caller; a value call must fund it from its own charge.
-    if transfer_cost != 0 && config.call_stipend > cost {
-        return Err(ExitError::OutOfGas);
+impl CallCost {
+    pub(super) fn gas(self, config: &Config) -> Result<u64, ExitError> {
+        let transfer_cost = if self.transfers_value {
+            consts::G_CALLVALUE
+        } else {
+            0
+        };
+        let creation_cost = if self.new_account_charged {
+            consts::G_NEWACCOUNT
+        } else {
+            0
+        };
+        let cost = address_access_cost(
+            self.target_is_cold,
+            self.delegated_designator_is_cold,
+            config.gas_call,
+            config,
+        ) + u64::from(transfer_cost)
+            + u64::from(creation_cost);
+
+        // Unused stipend returns to the caller; a value call must fund it from its own charge.
+        if self.transfers_value && config.call_stipend > cost {
+            return Err(ExitError::OutOfGas);
+        }
+
+        Ok(cost)
     }
-
-    Ok(cost)
 }
 
 pub const fn non_delegated_access_cost(is_cold: bool, regular_value: u64, config: &Config) -> u64 {
