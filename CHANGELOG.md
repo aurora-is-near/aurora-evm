@@ -107,6 +107,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** Removed `Handler::authority_code`. Custom handlers should remove this
   method from their trait implementation; `get_authority_target` is unchanged.
+- **Breaking:** Removed `ExitError::UsizeOverflow`. The interpreter was its only source, and
+  it now reports `OutOfGas` for the same operands (see Fixed). `StackExecutor` never returned
+  the variant, because gas pricing rejects such operands first, so transaction results are
+  unchanged. Remove its arm from exhaustive matches. A host or precompile that constructed
+  the variant should return `ExitError::OutOfGas` or `ExitError::Other` instead. With
+  `with-codec`, 16 is the last SCALE index of `ExitError`.
 - The public `gasometer::dynamic_opcode_cost`. Pricing a dynamic opcode now includes the
   check before its state access, which needs the executor's gasometer, so the function is
   crate-private and called from `StackExecutor::before_bytecode`.
@@ -120,7 +126,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discard all affected frames; a precompile cannot turn them into success, revert, or
   a normal CALL failure.
 - Restore `with-codec` builds: SCALE index 15 remains `InvalidCode`, 16 remains
-  `CreateContractStartingWithEF`, and `UsizeOverflow` uses the distinct index 17.
+  `CreateContractStartingWithEF`. `UsizeOverflow`, which also declared index 15, is removed.
+- The public preludes now expose the same imports with and without `std`, including
+  `prelude::Box` and `core::prelude::vec!`.
+- When `Machine` or `Runtime` executes without the executor's gas checks, memory offsets
+  and lengths that do not fit in `usize` report `OutOfGas`, the error gas pricing gives for
+  the same operands. They reported the removed `UsizeOverflow` before. Zero-length
+  operations still ignore memory offsets; oversized taken jumps still report `InvalidJump`.
 - Direct `Gasometer::record_stipend` calls cannot return more gas than was charged: the excess
   fails the gasometer with `OutOfGas` instead of underflowing the gas used.
 - With a finite `Config::memory_limit`, `Memory::resize_offset` and `Memory::resize_end`

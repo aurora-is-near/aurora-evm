@@ -17,6 +17,12 @@ pub enum Control {
     Trap(Opcode),
 }
 
+impl From<ExitReason> for Control {
+    fn from(reason: ExitReason) -> Self {
+        Self::Exit(reason)
+    }
+}
+
 #[inline]
 pub fn eval<H: InterpreterHandler>(
     machine: &mut Machine,
@@ -326,4 +332,28 @@ fn eval_table<H: InterpreterHandler>(
             }
         }
     }
+}
+
+#[test]
+fn conversion_pops_once_and_only_evaluates_the_error_on_overflow() {
+    use crate::macros::{as_usize_or_fail, try_or_fail};
+    use crate::{utils::USIZE_MAX, Stack};
+
+    fn convert(stack: &mut Stack, error: impl FnOnce() -> ExitError) -> Control {
+        Control::Jump(as_usize_or_fail!(try_or_fail!(stack.pop()), error()))
+    }
+
+    let mut stack = Stack::new(2);
+    stack.push(USIZE_MAX + 1).unwrap();
+    stack.push(USIZE_MAX).unwrap();
+    let valid = convert(&mut stack, || panic!("a fitting value needs no error"));
+
+    assert_eq!(valid, Control::Jump(usize::MAX));
+    assert_eq!(stack.len(), 1);
+
+    let overflow = convert(&mut stack, || ExitError::InvalidJump);
+    let underflow = convert(&mut stack, || panic!("the pop failed before conversion"));
+
+    assert_eq!(overflow, Control::Exit(ExitError::InvalidJump.into()));
+    assert_eq!(underflow, Control::Exit(ExitError::StackUnderflow.into()));
 }
