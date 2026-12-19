@@ -54,8 +54,14 @@ pub struct Machine {
 
 /// EVM interpreter handler.
 pub trait InterpreterHandler {
+    /// Called for a fetched instruction before its execution. `pc` is the byte
+    /// offset of that instruction. A host running the core directly supplies
+    /// fork gating and pricing here; the core does not select a fork.
+    /// Use `pc` and `opcode`, not [`Machine::position`] or [`Machine::inspect`]:
+    /// the interpreter keeps its cursor locally while running core instructions.
+    ///
     /// # Errors
-    /// Return `ExitError`
+    /// Return an error to reject this instruction without executing it.
     fn before_bytecode(
         &mut self,
         opcode: Opcode,

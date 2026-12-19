@@ -2,7 +2,8 @@ use crate::prelude::*;
 use crate::{Context, ExitError, ExitFatal, ExitReason, ExitRevert, ExitSucceed, Transfer};
 use primitive_types::{H160, H256};
 
-/// A precompile result.
+/// The outcome of a recognized precompile. [`PrecompileSet::execute`] returns
+/// `None` instead when the executor should run the account's bytecode.
 pub type PrecompileResult = Result<PrecompileOutput, PrecompileFailure>;
 
 /// Data returned by a precompile on success.
@@ -15,10 +16,11 @@ pub struct PrecompileOutput {
 /// Data returned by a precompile in case of failure.
 #[derive(Debug, Eq, PartialEq, Clone)]
 pub enum PrecompileFailure {
-    /// Reverts the state changes and consume all the gas.
+    /// Discard the frame's changes and consume its remaining gas. No output is returned.
     Error { exit_status: ExitError },
-    /// Reverts the state changes.
-    /// Returns the provided error message.
+    /// Roll back the frame's changes, return the output bytes and release unused gas
+    /// to the caller. Gas already charged is not restored. A failed gas charge cannot
+    /// be turned into a revert by returning this variant.
     Revert {
         exit_status: ExitRevert,
         output: Vec<u8>,
@@ -40,6 +42,11 @@ pub trait PrecompileHandle {
     /// A fatal subcall is terminal: the precompile must stop. The stack executor
     /// preserves that fatal reason regardless of the precompile's return value;
     /// subsequent subcalls do not execute and state changes cannot commit.
+    ///
+    /// Unlike ordinary bytecode calls, this synchronous call re-enters the stack
+    /// executor on the native stack. A chain of precompile callbacks can exhaust
+    /// that stack before reaching the EVM depth limit. The host must provide
+    /// enough stack space or bound callback nesting in its precompiles.
     fn call(
         &mut self,
         to: H160,
@@ -95,18 +102,18 @@ pub trait PrecompileHandle {
     fn gas_limit(&self) -> Option<u64>;
 }
 
-/// A set of precompiles.
-///
-/// Checks if the provided address is in the precompile set. This should be
-/// as cheap as possible since it may be called often.
+/// Precompiles active for the selected fork. Pricing and dispatch must agree on membership.
 pub trait PrecompileSet {
-    /// Tries to execute a precompile in the precompile set.
-    /// If the provided address is not a precompile, returns None.
+    /// Dispatch by [`PrecompileHandle::code_address`], which may differ from the
+    /// execution context's address (e.g. `DELEGATECALL`). Do not assume a prior
+    /// [`Self::is_precompile`] check. Return `Some` even on failure. For an unknown
+    /// address, return `None` without charging gas or changing state: bytecode runs next.
     fn execute(&self, handle: &mut impl PrecompileHandle) -> Option<PrecompileResult>;
 
-    /// Check if the given address is a precompile. Should only be called to
-    /// perform the check while not executing the precompile afterward, since
-    /// `execute` already performs a check internally.
+    /// Report membership without executing code. For [EIP-2929: Gas cost increases
+    /// for state access opcodes](https://eips.ethereum.org/EIPS/eip-2929), precompile
+    /// addresses are warm from the first access. Keep this check cheap: it can
+    /// precede [`Self::execute`] or occur on its own, for example during `BALANCE`.
     fn is_precompile(&self, address: H160) -> bool;
 }
 
@@ -120,13 +127,13 @@ impl PrecompileSet for () {
     }
 }
 
-/// Precompiles function signature. Expected input arguments are:
-///  * Input
-///  * Gas limit
-///  * Context
-///  * Is static
+/// Function adapter for `BTreeMap<H160, PrecompileFn>`. Receives the input,
+/// frame gas limit, execution context and effective static flag, in that order.
 ///
-/// In case of success returns the output and the cost.
+/// On success the map adapter charges the returned cost exactly once; a charge
+/// failure replaces the output with an error. On failure there is no separate
+/// cost in this interface. A revert keeps its payload and the unused frame gas;
+/// use a handle-based implementation to charge partial work before reverting.
 pub type PrecompileFn =
     fn(&[u8], Option<u64>, &Context, bool) -> Result<(PrecompileOutput, u64), PrecompileFailure>;
 
@@ -150,9 +157,9 @@ impl PrecompileSet for BTreeMap<H160, PrecompileFn> {
         })
     }
 
-    /// Check if the given address is a precompile. Should only be called to
-    /// perform the check while not executing the precompile afterward, since
-    /// `execute` already performs a check internally.
+    /// Checks whether a precompile is registered at `address` without running it.
+    /// The executor uses this lookup for EIP-2929 warm access pricing. [`Self::execute`]
+    /// looks up the function itself, so dispatch requires no prior membership check.
     fn is_precompile(&self, address: H160) -> bool {
         self.contains_key(&address)
     }
