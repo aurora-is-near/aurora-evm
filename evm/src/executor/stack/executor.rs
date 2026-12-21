@@ -431,6 +431,9 @@ pub struct StackExecutor<'config, 'precompiles, S, P> {
     precompile_set: &'precompiles P,
     /// Shared by nested calls, including precompile subcalls, until the root execution ends.
     jump_dests: JumpDestCache,
+    /// Disables implicit precompile warmth for the entire system call tree.
+    /// The journal still tracks actual accesses and rolls them back on revert.
+    system_call_active: bool,
 }
 
 impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
@@ -457,6 +460,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             state,
             precompile_set,
             jump_dests: JumpDestCache::new(),
+            system_call_active: false,
         }
     }
 
@@ -846,18 +850,25 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         self.finish_root(capture, |interrupt| interrupt.0)
     }
 
-    /// Execute a system-level call as defined by EIP-4788, EIP-2935, EIP-7002, EIP-7251,
-    /// and future EIPs.
+    /// Execute a protocol call before or after the block's user transactions.
     ///
-    /// System calls are made by the protocol itself at the start of each block, before any user
-    /// transactions are processed. They follow the call semantics of a regular `CALL` with these
-    /// specific properties:
+    /// Before transactions:
+    /// - [EIP-4788: Beacon block root in the EVM](https://eips.ethereum.org/EIPS/eip-4788)
+    /// - [EIP-2935: Serve historical block hashes from state](https://eips.ethereum.org/EIPS/eip-2935)
+    ///
+    /// After transactions:
+    /// - [EIP-7002: Execution layer triggerable withdrawals](https://eips.ethereum.org/EIPS/eip-7002)
+    /// - [EIP-7251: Increase the MAX_EFFECTIVE_BALANCE](https://eips.ethereum.org/EIPS/eip-7251)
+    ///
+    /// Give each call a fresh state: `30_000_000` gas, empty address and storage access sets,
+    /// and empty transient storage. This method neither clears existing entries nor prewarms
+    /// the caller, target, coinbase or precompiles. A precompile is cold until first accessed.
+    /// Child frames inherit warm addresses and slots, but pass new accesses back only on success.
+    ///
     /// - `caller` is the protocol-defined `SYSTEM_ADDRESS` (`0xfffffffffffffffffffffffffffffffffffffffe`).
     /// - `value` is always zero — no ETH is transferred.
     /// - `address` — the system contract to call (e.g. the `beacon_root` or `blockhash` contract).
-    /// - `data` — ABI-encoded call data passed to the system contract.
-    /// - **Gas limit** is implicitly inherited from the executor's `metadata`. According to EIPs,
-    ///   the host must initialize the executor with exactly `30_000_000` gas prior to this call.
+    /// - `data` is the input specified by the protocol, which may be empty.
     ///
     /// Additional behavioral overrides:
     /// - No `Transfer` is performed: balance checks on the caller are skipped entirely.
@@ -875,8 +886,13 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             apparent_value: U256::zero(),
         };
 
+        // `call_inner` can run a precompile immediately or return a runtime for `finish_root`.
+        // Restore ordinary pricing only after the root and all its children have exited.
+        self.system_call_active = true;
         let capture = self.call_inner(address, None, data, None, false, false, false, context);
-        self.finish_root(capture, |interrupt| interrupt.0)
+        let outcome = self.finish_root(capture, |interrupt| interrupt.0);
+        self.system_call_active = false;
+        outcome
     }
 
     /// Returns the transaction's used gas, or a candidate limit when [`Config::estimate`] is set.
@@ -1129,6 +1145,9 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         Ok(gas_limit)
     }
 
+    /// Start a creation without implicitly warming the creator.
+    /// Ordinary transactions prewarm the sender and target. Nested CALLs and creations
+    /// warm their destinations before entry, but a system call can start with a cold creator.
     fn create_inner(
         &mut self,
         caller: H160,
@@ -1170,10 +1189,10 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             return Capture::Exit((ExitError::OutOfFund.into(), Vec::new()));
         }
 
-        // Warm address for EIP-2929: only after the depth and balance checks have passed
-        self.state
-            .metadata_mut()
-            .access_addresses([caller, address].iter().copied());
+        // EIP-2929: warm only the destination. Do not prewarm a cold `caller`.
+        // Record it after the nonce, depth and balance checks but in the creating frame,
+        // so a collision or initcode revert cannot undo the access.
+        self.state.metadata_mut().access_address(address);
 
         let gas_limit = try_or_fail!(self.calc_gas_limit_and_record(target_gas, take_l64));
 
@@ -1200,7 +1219,10 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
 
         // Check nonce and increment it for created address after  entering substate
         if self.config.create_increase_nonce {
-            try_or_fail!(self.state.inc_nonce(address));
+            if let Err(error) = self.state.inc_nonce(address) {
+                try_or_fail!(self.exit_substate(&StackExitKind::Failed));
+                return Capture::Exit((error.into(), Vec::new()));
+            }
         }
 
         // Transfer funds if needed
@@ -1649,9 +1671,14 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> Handler
         }
     }
 
+    /// Ordinary transactions treat precompiles as warm without inserting them into the
+    /// access set. System calls consult the journal for them just like any other address.
     fn is_cold(&mut self, address: H160, maybe_index: Option<H256>) -> bool {
         match maybe_index {
-            None => !self.precompile_set.is_precompile(address) && self.state.is_cold(address),
+            None => {
+                (self.system_call_active || !self.precompile_set.is_precompile(address))
+                    && self.state.is_cold(address)
+            }
             Some(index) => self.state.is_storage_cold(address, index),
         }
     }
