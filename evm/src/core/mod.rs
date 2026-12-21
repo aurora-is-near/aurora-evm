@@ -33,7 +33,6 @@ use core::ops::Range;
 use eval::{eval, Control};
 use prelude::*;
 use primitive_types::{H160, U256};
-use utils::USIZE_MAX;
 
 /// Core execution layer for EVM.
 pub struct Machine {
@@ -55,8 +54,14 @@ pub struct Machine {
 
 /// EVM interpreter handler.
 pub trait InterpreterHandler {
+    /// Called for a fetched instruction before its execution. `pc` is the byte
+    /// offset of that instruction. A host running the core directly supplies
+    /// fork gating and pricing here; the core does not select a fork.
+    /// Use `pc` and `opcode`, not [`Machine::position`] or [`Machine::inspect`]:
+    /// the interpreter keeps its cursor locally while running core instructions.
+    ///
     /// # Errors
-    /// Return `ExitError`
+    /// Return an error to reject this instruction without executing it.
     fn before_bytecode(
         &mut self,
         opcode: Opcode,
@@ -150,28 +155,20 @@ impl Machine {
         self.code.get(position).map(|v| (Opcode(*v), &self.stack))
     }
 
-    /// Copy and get the return value of the machine, if any.
+    /// Copies the bytes selected by `RETURN` or `REVERT`, padding unwritten memory with zeros.
+    /// The result is empty until either opcode records a range.
     #[must_use]
     pub fn return_value(&self) -> Vec<u8> {
-        if self.return_range.start > USIZE_MAX {
-            vec![0; (self.return_range.end - self.return_range.start).as_usize()]
-        } else if self.return_range.end > USIZE_MAX {
-            let mut ret = self.memory.get(
-                self.return_range.start.as_usize(),
-                usize::MAX - self.return_range.start.as_usize(),
-            );
-
-            let new_len = (self.return_range.end - self.return_range.start).as_usize();
-            if ret.len() < new_len {
-                ret.resize(new_len, 0);
-            }
-            ret
-        } else {
-            self.memory.get(
-                self.return_range.start.as_usize(),
-                (self.return_range.end - self.return_range.start).as_usize(),
-            )
+        // A zero-length range may start at any U256 offset.
+        if self.return_range.is_empty() {
+            return Vec::new();
         }
+
+        // RETURN and REVERT check start and len against USIZE_MAX, then validate
+        // start + len with usize::checked_add. Both bounds already fit in usize.
+        let start = self.return_range.start.as_usize();
+        self.memory
+            .get(start, self.return_range.end.as_usize() - start)
     }
 
     /// Step the machine, executing until exit or trap.

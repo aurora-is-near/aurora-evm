@@ -15,29 +15,29 @@ pub mod tracing;
 
 #[cfg(feature = "tracing")]
 macro_rules! event {
-    ($x:expr) => {
-        use self::tracing::Event::*;
-        self::tracing::with(|listener| listener.event($x));
-    };
+    ($x:expr) => {{
+        use $crate::gasometer::tracing::Event::*;
+        $crate::gasometer::tracing::with(|listener| listener.event($x));
+    }};
 }
 #[cfg(feature = "force-debug")]
 macro_rules! log_gas {
-	($self:expr, $($arg:tt)*) => (
-	log::trace!(target: "evm", "Gasometer {} [Gas used: {}, Gas left: {}]", format_args!($($arg)*),
+	($self:expr, $($arg:tt)*) => {{
+	::log::trace!(target: "evm", "Gasometer {} [Gas used: {}, Gas left: {}]", format_args!($($arg)*),
 	$self.total_used_gas(), $self.gas());
 	#[cfg(feature = "print-debug")]
 	println!("\t# {} [{} | {}]", format_args!($($arg)*), $self.total_used_gas(), $self.gas());
-	);
+	}};
 }
 
 #[cfg(not(feature = "force-debug"))]
 macro_rules! log_gas {
-    ($self:expr, $($arg:tt)*) => {};
+    ($self:expr, $($arg:tt)*) => {{}};
 }
 
 #[cfg(not(feature = "tracing"))]
 macro_rules! event {
-    ($x:expr) => {};
+    ($x:expr) => {{}};
 }
 
 #[cfg(test)]
@@ -1559,6 +1559,21 @@ impl MemoryCost {
         } else {
             other
         }
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    // No local `tracing` module: the macro must resolve its own event type.
+    #[test]
+    fn event_is_a_lazy_expression_without_a_listener() {
+        let cost = core::cell::Cell::new(7);
+        let () = event!(RecordCost {
+            cost: cost.take(),
+            snapshot: None,
+        });
+
+        assert_eq!(cost.get(), 7);
     }
 }
 

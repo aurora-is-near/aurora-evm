@@ -256,3 +256,79 @@ pub fn revert(state: &mut Machine) -> Control {
     state.return_range = start..(start + len);
     Control::Exit(ExitRevert::Reverted.into())
 }
+
+#[cfg(test)]
+mod macro_tests {
+    // Keep Control, ExitError, H256 and U256 out of scope at the expansion site.
+    use super::Control as Flow;
+    use crate::macros::{as_usize_or_fail, op2_u256_tuple, pop_h256, push_h256};
+    use crate::prelude::Rc;
+    use crate::utils::USIZE_MAX;
+    use crate::Machine;
+    use core::cell::Cell;
+    use primitive_types::U256 as Word;
+
+    fn convert(counter: &Cell<usize>, value: Word) -> Flow {
+        let index = as_usize_or_fail!({
+            counter.set(counter.get() + 1);
+            value
+        });
+        Flow::Continue(index)
+    }
+
+    #[test]
+    fn conversion_evaluates_its_operand_once_on_both_paths() {
+        let calls = Cell::new(0);
+
+        assert_eq!(convert(&calls, Word::one()), Flow::Continue(1));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            convert(&calls, Word::MAX),
+            Flow::Exit(crate::ExitError::UsizeOverflow.into())
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    fn convert_jump(value: Word) -> Flow {
+        Flow::Jump(as_usize_or_fail!(value, crate::ExitError::InvalidJump))
+    }
+
+    #[test]
+    fn conversion_accepts_usize_max_and_fails_above_it_with_the_given_reason() {
+        let calls = Cell::new(0);
+        let above = USIZE_MAX + Word::one();
+
+        assert_eq!(convert(&calls, USIZE_MAX), Flow::Continue(usize::MAX));
+        assert_eq!(
+            convert(&calls, above),
+            Flow::Exit(crate::ExitError::UsizeOverflow.into())
+        );
+        assert_eq!(convert_jump(USIZE_MAX), Flow::Jump(usize::MAX));
+        assert_eq!(
+            convert_jump(above),
+            Flow::Exit(crate::ExitError::InvalidJump.into())
+        );
+    }
+
+    fn double_top(machine: &mut Machine) -> Flow {
+        pop_h256!(machine, value);
+        push_h256!(machine, value, value);
+        op2_u256_tuple!(machine, overflowing_add)
+    }
+
+    #[test]
+    fn stack_and_arithmetic_macros_resolve_their_own_types() {
+        let mut machine = Machine::new(Rc::default(), Rc::default(), 2, 0);
+
+        assert_eq!(
+            double_top(&mut machine),
+            Flow::Exit(crate::ExitError::StackUnderflow.into())
+        );
+
+        machine.stack_mut().push(Word::MAX).unwrap();
+        let result = double_top(&mut machine);
+
+        assert_eq!(result, Flow::Continue(1));
+        assert_eq!(machine.stack().data(), &[Word::MAX - Word::one()]);
+    }
+}

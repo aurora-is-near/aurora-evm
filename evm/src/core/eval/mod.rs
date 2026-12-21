@@ -17,6 +17,12 @@ pub enum Control {
     Trap(Opcode),
 }
 
+impl From<ExitReason> for Control {
+    fn from(reason: ExitReason) -> Self {
+        Self::Exit(reason)
+    }
+}
+
 #[inline]
 pub fn eval<H: InterpreterHandler>(
     machine: &mut Machine,
