@@ -1,4 +1,4 @@
-use crate::core::utils::{Sign, I256};
+use crate::core::utils::I256;
 use crate::utils::{U256_ONE, U256_VALUE_256, U256_VALUE_32, U256_ZERO};
 use primitive_types::U256;
 
@@ -74,27 +74,17 @@ pub fn shr(shift: U256, value: U256) -> U256 {
 
 #[inline]
 pub fn sar(shift: U256, value: U256) -> U256 {
-    let value = I256::from(value);
-
-    if value == I256::zero() || shift >= U256_VALUE_256 {
-        let I256(sign, _) = value;
-        match sign {
-            // value is 0 or >=1, pushing 0
-            Sign::Plus | Sign::Zero => U256_ZERO,
-            // value is <0, pushing -1
-            Sign::Minus => I256(Sign::Minus, U256_ONE).into(),
-        }
+    // EIP-145: SAR rounds toward negative infinity. For a negative word, shifting
+    // its complement and inverting the result fills the high bits with ones.
+    let negative = value.bit(255);
+    if shift >= U256_VALUE_256 {
+        return if negative { U256::MAX } else { U256_ZERO };
+    }
+    let shift = shift.as_usize();
+    if negative {
+        !(!value >> shift)
     } else {
-        let shift = shift.as_usize();
-        match value.0 {
-            Sign::Plus | Sign::Zero => value.1 >> shift,
-            Sign::Minus => {
-                let shifted = ((value.1.overflowing_sub(U256_ONE).0) >> shift)
-                    .overflowing_add(U256_ONE)
-                    .0;
-                I256(Sign::Minus, shifted).into()
-            }
-        }
+        value >> shift
     }
 }
 
@@ -107,6 +97,43 @@ pub fn clz(op1: U256) -> U256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_comparisons_order_words_as_two_complement_values() {
+        // Ascending as signed values; the unsigned order of these words differs.
+        let minimum = U256_ONE << 255;
+        let words = [minimum, U256::MAX, U256_ZERO, U256_ONE, minimum - 1];
+
+        for (i, &left) in words.iter().enumerate() {
+            for (j, &right) in words.iter().enumerate() {
+                assert_eq!(slt(left, right), U256::from(u8::from(i < j)));
+                assert_eq!(sgt(left, right), U256::from(u8::from(i > j)));
+            }
+        }
+    }
+
+    #[test]
+    fn arithmetic_shift_sign_extends_at_word_boundaries() {
+        let high_bit = U256_ONE << 255;
+        let minus_three = U256::MAX - 2;
+
+        assert_eq!(sar(U256_ZERO, minus_three), minus_three);
+        assert_eq!(sar(U256_ONE, minus_three), U256::MAX - 1);
+        assert_eq!(sar(U256_ONE, 7.into()), 3.into());
+        assert_eq!(sar(64.into(), high_bit), U256::MAX << 191);
+        assert_eq!(sar(128.into(), high_bit - 1), (U256_ONE << 127) - 1);
+        assert_eq!(sar(254.into(), high_bit), U256::MAX - 1);
+        assert_eq!(sar(254.into(), high_bit - 1), U256_ONE);
+        assert_eq!(sar(255.into(), high_bit), U256::MAX);
+        assert_eq!(sar(255.into(), high_bit - 1), U256_ZERO);
+
+        // A wide shift must not be truncated to a machine word before the range check.
+        for shift in [U256_VALUE_256, U256_ONE << 32, U256_ONE << 64, U256::MAX] {
+            assert_eq!(sar(shift, high_bit), U256::MAX);
+            assert_eq!(sar(shift, U256_ONE), U256_ZERO);
+            assert_eq!(sar(shift, U256_ZERO), U256_ZERO);
+        }
+    }
 
     #[allow(clippy::cognitive_complexity)]
     #[test]

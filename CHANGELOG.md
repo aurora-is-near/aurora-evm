@@ -52,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Config::call_stipend` from its own opcode charge, in ordinary execution and in estimate
   mode; otherwise it fails with `OutOfGas`. Presets are unaffected: their stipend of 2,300 is
   below the 9,000 charged for a value transfer.
+- **Breaking:** The fields of `I256` are now private to prevent inconsistent signs and
+  magnitudes. Replace tuple construction with `I256::from(word)` using a two's-complement
+  `U256`, and use `into_parts()` instead of field access or destructuring.
+  `value % I256::zero()` now returns zero instead of panicking. The `SMOD` opcode
+  already returned zero for a zero divisor.
 - **Breaking (estimate mode only):** Frames use ordinary SSTORE pricing and gas forwarding.
   `StackExecutor::used_gas()` now reports an optimistic candidate: take the larger of gross
   gas and the calldata floor, add the configured stipend, scale by 64/63 and cap at the root
