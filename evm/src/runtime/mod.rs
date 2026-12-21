@@ -14,15 +14,15 @@ pub mod tracing;
 
 #[cfg(feature = "tracing")]
 macro_rules! event {
-    ($x:expr) => {
-        use crate::runtime::tracing::Event::*;
-        crate::runtime::tracing::with(|listener| listener.event($x));
-    };
+    ($x:expr) => {{
+        use $crate::runtime::tracing::Event::*;
+        $crate::runtime::tracing::with(|listener| listener.event($x));
+    }};
 }
 
 #[cfg(not(feature = "tracing"))]
 macro_rules! event {
-    ($x:expr) => {};
+    ($x:expr) => {{}};
 }
 
 mod context;
@@ -792,4 +792,15 @@ impl DerivedConfigInputs {
         config.has_clz = true;
         config
     }
+}
+
+#[test]
+fn runtime_event_skips_its_payload_without_a_listener() {
+    let opcode = core::cell::Cell::new(Opcode::CALL);
+    let () = event!(TrapResult {
+        opcode: opcode.replace(Opcode::STOP),
+        result: Ok(()),
+    });
+
+    assert_eq!(opcode.get(), Opcode::CALL);
 }
