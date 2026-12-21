@@ -66,7 +66,10 @@ pub(crate) fn with<F: FnOnce(&mut (dyn EventListener + 'static))>(f: F) {
     listener::with(f);
 }
 
-/// Run closure with provided listener.
+/// Deliver gasometer events to `new` for the duration of `f`.
+///
+/// The scope is separate from the executor and runtime listeners; the nesting, re-entrancy
+/// and `no_std` rules of [`crate::tracing::using`] apply to it as well.
 pub fn using<R, F: FnOnce() -> R>(new: &mut (dyn EventListener + 'static), f: F) -> R {
     listener::using(new, f)
 }

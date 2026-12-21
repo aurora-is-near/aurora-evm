@@ -1,5 +1,5 @@
 use super::{code_hash_of, Apply, ApplyBackend, Backend, Basic, Log, KECCAK_EMPTY};
-use crate::core::utils::{U256_ONE, U256_ZERO};
+use crate::core::utils::U256_ZERO;
 use crate::prelude::*;
 use primitive_types::{H160, H256, U256};
 
@@ -19,7 +19,8 @@ pub struct MemoryVicinity {
     pub origin: H160,
     /// Chain ID.
     pub chain_id: U256,
-    /// Environmental block hashes.
+    /// Ancestor hashes for `BLOCKHASH`, starting with the parent at index 0.
+    /// `MemoryBackend` ignores entries beyond the first 256 and returns zero for missing entries.
     pub block_hashes: Vec<H256>,
     /// Environmental block number.
     pub block_number: U256,
@@ -31,17 +32,25 @@ pub struct MemoryVicinity {
     pub block_difficulty: U256,
     /// Environmental block gas limit.
     pub block_gas_limit: U256,
-    /// Environmental base fee per gas.
+    /// The block's base fee per gas from London onward.
     ///
+    /// - [EIP-1559: Fee market change for ETH 1.0 chain](https://eips.ethereum.org/EIPS/eip-1559)
+    /// - [EIP-3198: BASEFEE opcode](https://eips.ethereum.org/EIPS/eip-3198)
     pub block_base_fee_per_gas: U256,
-    /// Environmental randomness.
+    /// The block's `prev_randao` from the Merge onward; `None` selects proof-of-work difficulty.
     ///
-    /// In Ethereum, this is the randomness beacon provided by the beacon
-    /// chain and is only enabled post Merge.
+    /// [EIP-4399: Supplant DIFFICULTY opcode with PREVRANDAO][eip-4399]
+    ///
+    /// [eip-4399]: https://eips.ethereum.org/EIPS/eip-4399
     pub block_randomness: Option<H256>,
-    /// EIP-4844
+    /// The block's blob base fee, required from Cancun even for transactions without blobs.
+    ///
+    /// - [EIP-4844: Shard Blob Transactions](https://eips.ethereum.org/EIPS/eip-4844)
+    /// - [EIP-7516: BLOBBASEFEE instruction](https://eips.ethereum.org/EIPS/eip-7516)
     pub blob_gas_price: Option<u128>,
-    /// EIP-4844
+    /// Versioned blob hashes for this transaction in `BLOBHASH` index order.
+    ///
+    /// [EIP-4844: Shard Blob Transactions](https://eips.ethereum.org/EIPS/eip-4844)
     pub blob_hashes: Vec<U256>,
 }
 
@@ -105,17 +114,23 @@ impl Backend for MemoryBackend<'_> {
     fn origin(&self) -> H160 {
         self.vicinity.origin
     }
+
     fn block_hash(&self, number: U256) -> H256 {
-        if number >= self.vicinity.block_number
-            || self.vicinity.block_number - number - U256_ONE
-                >= U256::from(self.vicinity.block_hashes.len())
-        {
-            H256::default()
-        } else {
-            let index = (self.vicinity.block_number - number - U256_ONE).as_usize();
-            self.vicinity.block_hashes[index]
+        let current = self.vicinity.block_number;
+        if number >= current {
+            return H256::zero();
         }
+
+        let depth = current - number;
+        let hashes = &self.vicinity.block_hashes;
+        if depth > U256::from(hashes.len().min(256)) {
+            return H256::zero();
+        }
+
+        // Depth is now 1..=256 and the parent is at index 0.
+        hashes[depth.as_usize() - 1]
     }
+
     fn block_number(&self) -> U256 {
         self.vicinity.block_number
     }
@@ -413,6 +428,48 @@ mod tests {
             assert_eq!(code.cached_hash, expected_cache);
             assert_eq!(code.into_parts(), (vec![0x5b], code_hash_of(&[0x5b])));
         }
+    }
+
+    #[test]
+    fn block_hash_limits_long_history_to_the_previous_256_blocks() {
+        let mut env = vicinity();
+        env.block_number = 300.into();
+        env.block_hashes = (1..=257).map(H256::from_low_u64_be).collect();
+        let backend = MemoryBackend::new(&env, BTreeMap::new());
+
+        // Truncating this future number to u64 would select the parent.
+        let future = (U256::one() << 64) + U256::from(299);
+
+        assert_eq!(backend.block_hash(299.into()), H256::from_low_u64_be(1));
+        assert_eq!(backend.block_hash(298.into()), H256::from_low_u64_be(2));
+        assert_eq!(backend.block_hash(44.into()), H256::from_low_u64_be(256));
+        assert_eq!(backend.block_hash(43.into()), H256::zero());
+        assert_eq!(backend.block_hash(300.into()), H256::zero());
+        assert_eq!(backend.block_hash(301.into()), H256::zero());
+        assert_eq!(backend.block_hash(future), H256::zero());
+        assert_eq!(backend.block_hash(U256::MAX), H256::zero());
+    }
+
+    #[test]
+    fn block_hash_distinguishes_missing_history_from_block_zero() {
+        let mut env = vicinity();
+        env.block_number = 2.into();
+        let empty = MemoryBackend::new(&env, BTreeMap::new());
+
+        assert_eq!(empty.block_hash(1.into()), H256::zero());
+
+        let parent = H256::repeat_byte(1);
+        env.block_hashes.push(parent);
+        let short = MemoryBackend::new(&env, BTreeMap::new());
+
+        assert_eq!(short.block_hash(1.into()), parent);
+        assert_eq!(short.block_hash(U256::zero()), H256::zero());
+
+        let genesis = H256::repeat_byte(2);
+        env.block_hashes.push(genesis);
+        let complete = MemoryBackend::new(&env, BTreeMap::new());
+
+        assert_eq!(complete.block_hash(U256::zero()), genesis);
     }
 
     #[test]
