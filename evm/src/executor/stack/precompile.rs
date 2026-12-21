@@ -110,10 +110,13 @@ pub trait PrecompileSet {
     /// address, return `None` without charging gas or changing state: bytecode runs next.
     fn execute(&self, handle: &mut impl PrecompileHandle) -> Option<PrecompileResult>;
 
-    /// Report membership without executing code. For [EIP-2929: Gas cost increases
-    /// for state access opcodes](https://eips.ethereum.org/EIPS/eip-2929), precompile
-    /// addresses are warm from the first access. Keep this check cheap: it can
+    /// Report membership without executing code. Keep this check cheap: it can
     /// precede [`Self::execute`] or occur on its own, for example during `BALANCE`.
+    ///
+    /// Under [EIP-2929: Gas cost increases for state access opcodes](https://eips.ethereum.org/EIPS/eip-2929),
+    /// ordinary transactions treat precompiles as warm from the start. In a
+    /// [system call](super::StackExecutor::system_call), access pricing uses the
+    /// journal instead: a precompile is cold until first accessed.
     fn is_precompile(&self, address: H160) -> bool;
 }
 
@@ -158,8 +161,8 @@ impl PrecompileSet for BTreeMap<H160, PrecompileFn> {
     }
 
     /// Checks whether a precompile is registered at `address` without running it.
-    /// The executor uses this lookup for EIP-2929 warm access pricing. [`Self::execute`]
-    /// looks up the function itself, so dispatch requires no prior membership check.
+    /// The executor uses this lookup for EIP-2929 pricing in ordinary transactions,
+    /// not in system calls. [`Self::execute`] looks up the function independently.
     fn is_precompile(&self, address: H160) -> bool {
         self.contains_key(&address)
     }
