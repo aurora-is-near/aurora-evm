@@ -95,7 +95,18 @@ impl Runtime {
         &self.context
     }
 
-    /// Loop stepping the runtime until it stops.
+    /// Executes one frame until exit or a host interrupt.
+    ///
+    /// On [`Capture::Exit`] this frame has halted. On [`Capture::Trap`] the
+    /// program counter is past CALL or CREATE, but the instruction's result is
+    /// missing. A custom host must handle the interrupt, settle any child
+    /// substate and release the [`Resolve`] borrow. Call [`Self::finish_call`] or
+    /// [`Self::finish_create`] exactly once. Resume with `run` only on `Ok(())`;
+    /// on `Err(reason)`, end this frame with that reason.
+    ///
+    /// With the stack executor, start with
+    /// [`StackExecutor::execute`](crate::executor::stack::StackExecutor::execute)
+    /// instead. Its child runtimes are private and cannot be driven by an external host.
     pub fn run<H: Handler + InterpreterHandler>(
         &mut self,
         handler: &mut H,
@@ -152,8 +163,11 @@ impl Runtime {
         }
     }
 
+    /// Complete a trapped creation. Supply the created address on success and the
+    /// revert payload only on revert. This updates the parent, not the child state.
+    ///
     /// # Errors
-    /// Return `ExitReason`
+    /// A fatal child exit or a failed stack push ends the parent; do not resume it.
     pub fn finish_create(
         &mut self,
         reason: ExitReason,
@@ -166,8 +180,15 @@ impl Runtime {
         result
     }
 
+    /// Complete a trapped call. `return_data` becomes the parent's return data
+    /// buffer in every case: supply the child's output on success or revert and
+    /// no data after an error. Success and revert copy as much of the output as
+    /// fits in the requested region. Revert and ordinary errors push zero and
+    /// allow execution to continue.
+    ///
     /// # Errors
-    /// Return `ExitReason`
+    /// A fatal child exit, failed output copy or failed stack push ends the parent;
+    /// do not resume it.
     pub fn finish_call(
         &mut self,
         reason: ExitReason,
