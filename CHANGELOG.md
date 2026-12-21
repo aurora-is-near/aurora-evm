@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bytes when possible and padding unwritten bytes with zeroes when needed.
 - `Backend::code_rc` defaults to wrapping the result of `code`. Backends can override it
   to share existing code without copying its bytes.
+- `executor::stack` now re-exports `PrecompileResult`, the result type returned by a
+  recognized precompile. Implementations of `PrecompileSet::execute` can use
+  `Option<PrecompileResult>` without defining their own alias.
 
 ### Changed
 

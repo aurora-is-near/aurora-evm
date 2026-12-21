@@ -1,6 +1,10 @@
 use super::{Handler, Runtime};
 
-/// Interrupt resolution.
+/// The host operation and a borrow of the suspended parent.
+///
+/// Consume this value before completing the parent via
+/// [`Runtime::finish_call`] or [`Runtime::finish_create`].
+/// Dropping the borrow alone neither settles the child state nor pushes its result.
 pub enum Resolve<'a, H: Handler> {
     /// Create interrupt resolution.
     Create(H::CreateInterrupt, ResolveCreate<'a>),
@@ -8,7 +12,7 @@ pub enum Resolve<'a, H: Handler> {
     Call(H::CallInterrupt, ResolveCall<'a>),
 }
 
-/// Create interrupt resolution.
+/// Keeps the parent borrowed until the host is ready to call [`Runtime::finish_create`].
 pub struct ResolveCreate<'a> {
     _runtime: &'a mut Runtime,
 }
@@ -19,7 +23,7 @@ impl<'a> ResolveCreate<'a> {
     }
 }
 
-/// Call interrupt resolution.
+/// Keeps the parent borrowed until the host is ready to call [`Runtime::finish_call`].
 pub struct ResolveCall<'a> {
     _runtime: &'a mut Runtime,
 }

@@ -425,6 +425,23 @@ pub trait StackState<'config>: Backend {
 }
 
 /// Stack-based executor.
+///
+/// The `transact_*` methods execute a message, not a signed envelope, and do not
+/// validate it. Under Ethereum rules the host must reject an invalid transaction
+/// before calling them: check the sender, nonce, gas limits and funds for value
+/// plus fees. The host also handles fee settlement and initializes the root
+/// gasometer with the same gas limit it passes to the method.
+///
+/// A transaction that fails those checks still produces a journal, and its effects
+/// are not uniform. Insufficient funds for the transfer are detected *after* the
+/// sender nonce is incremented for a call but *before* it is incremented for a
+/// creation. Insufficient intrinsic gas and
+/// [EIP-3860: Limit and meter initcode](https://eips.ethereum.org/EIPS/eip-3860)
+/// size rejections exhaust the gasometer before the nonce changes. A host that
+/// applies such a journal takes these effects as they are: a rejection that leaves
+/// the nonce unchanged lets the same signed transaction be charged again. In
+/// contrast, a valid transaction that reverts during execution still advances the
+/// sender nonce.
 pub struct StackExecutor<'config, 'precompiles, S, P> {
     config: &'config Config,
     state: S,
@@ -478,7 +495,9 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         self.state
     }
 
-    /// Create a substate executor from the current executor.
+    /// Open a child substate with its own gasometer. When driving frames manually,
+    /// reserve `gas_limit` on the parent first: this method does not debit it,
+    /// but [`Self::exit_substate`] credits unused child gas on success or revert.
     pub fn enter_substate(&mut self, gas_limit: u64, is_static: bool) {
         self.state.enter(gas_limit, is_static);
     }
@@ -506,7 +525,14 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         }
     }
 
-    /// Execute the runtime until it returns.
+    /// Run a caller-supplied root in the current substate, driving nested calls
+    /// and creations through completion. Use this instead of calling
+    /// [`Runtime::run`] directly with this executor: only the executor can access
+    /// the child runtimes inside its interrupts.
+    ///
+    /// This does not open or settle the root substate, even on failure. The host
+    /// owns that boundary. Use the `transact_*` methods for transaction setup,
+    /// including intrinsic gas and sender nonce handling.
     pub fn execute(&mut self, runtime: &mut Runtime) -> ExitReason {
         let mut call_stack: SmallVec<[TaggedRuntime; DEFAULT_CALL_STACK_CAPACITY]> =
             smallvec!(TaggedRuntime {
@@ -638,7 +664,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         gasometer.record_transaction(transaction_cost)
     }
 
-    /// Execute a `CREATE` transaction.
+    /// Execute a `CREATE` transaction. See [`StackExecutor`] for host validation.
     pub fn transact_create(
         &mut self,
         caller: H160,
@@ -685,7 +711,9 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         self.finish_root(capture, |interrupt| interrupt.0)
     }
 
-    /// Same as `CREATE` but uses a specified address for created smart contract.
+    /// Create at a host-supplied address. In addition to [`StackExecutor`]'s
+    /// preconditions, the host must enforce any applicable initcode size limit:
+    /// this extension charges the EIP-3860 word cost when enabled but does not check size.
     #[cfg(feature = "create-fixed")]
     pub fn transact_create_fixed(
         &mut self,
@@ -723,7 +751,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         self.finish_root(capture, |interrupt| interrupt.0)
     }
 
-    /// Execute a `CREATE2` transaction.
+    /// Execute a `CREATE2` transaction. See [`StackExecutor`] for host validation.
     #[allow(clippy::too_many_arguments)]
     pub fn transact_create2(
         &mut self,
@@ -780,7 +808,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         self.finish_root(capture, |interrupt| interrupt.0)
     }
 
-    /// Execute a `CALL` transaction with a given parameters
+    /// Execute a `CALL` transaction. See [`StackExecutor`] for host validation.
     ///
     /// ## Notes
     /// - `access_list` associated to [EIP-2930: Optional access lists](https://eips.ethereum.org/EIPS/eip-2930)
