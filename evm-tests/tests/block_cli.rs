@@ -1,3 +1,6 @@
+use aurora_evm_block_execution::block::{Block, BlockBody, Header};
+use aurora_evm_block_execution::constants::EMPTY_ROOT_HASH;
+use primitive_types::H256;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -33,6 +36,34 @@ fn fixture(network: &str) -> Value {
     })
 }
 
+/// An empty Cancun block consumes no gas. Recompute the hash even for a wrong gas
+/// commitment so that only execution can detect the mismatch.
+fn cancun_fixture(gas_used: u64) -> Value {
+    let header = Header {
+        gas_limit: 30_000_000,
+        base_fee_per_gas: Some(1),
+        withdrawals_root: Some(EMPTY_ROOT_HASH),
+        blob_gas_used: Some(0),
+        excess_blob_gas: Some(0),
+        parent_beacon_block_root: Some(H256::zero()),
+        ..Header::default()
+    };
+    let genesis = Block::new(header, BlockBody::new(Vec::new(), Some(Vec::new())));
+    let mut child = genesis.clone();
+    child.header.parent_hash = genesis.header.hash_slow();
+    child.header.number = 1;
+    child.header.timestamp = 12;
+    child.header.gas_used = gas_used;
+
+    let mut case = fixture("Cancun");
+    case["genesisBlockHeader"]["hash"] = json!(child.header.parent_hash);
+    case["genesisBlockHeader"]["stateRoot"] = json!(genesis.state_root);
+    case["genesisRLP"] = json!(format!("0x{}", hex::encode(rlp::encode(&genesis))));
+    case["blocks"][0]["rlp"] = json!(format!("0x{}", hex::encode(rlp::encode(&child))));
+    case["lastblockhash"] = json!(child.header.hash_slow());
+    case
+}
+
 fn parse_file(name: &str, contents: &str, args: &[&str]) -> Output {
     let path =
         Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}.json", std::process::id()));
@@ -49,6 +80,59 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn validation_checks_execution_and_fixture_commitments_after_filtering() {
+    let mut by_hash = cancun_fixture(0);
+    by_hash.as_object_mut().unwrap().remove("postState");
+    by_hash["postStateHash"] = json!(EMPTY_ROOT_HASH);
+    let mut wrong_root = by_hash.clone();
+    wrong_root["postStateHash"] = json!(format!("0x{}", "11".repeat(32)));
+    let input = json!({
+        "valid_full": cancun_fixture(0),
+        "valid_hash": by_hash,
+        "bad_gas": cancun_fixture(1),
+        "bad_root": wrong_root
+    })
+    .to_string();
+    let output = parse_file("validate", &input, &["-n", "valid_"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+
+    assert!(output.status.success());
+    assert!(stdout.contains("Stateless validation: 2 passed, 0 failed, 0 skipped"));
+
+    let output = parse_file("validate", &input, &[]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout.contains("Stateless validation: 2 passed, 2 failed, 0 skipped"));
+    assert!(stderr.contains("::bad_gas [Cancun]: blocks[0]"), "{stderr}");
+    assert!(stderr.contains("GasUsedMismatch"), "{stderr}");
+    assert!(
+        stderr.contains("::bad_root [Cancun]: post-state root"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn validation_does_not_count_skipped_scenarios_as_successes() {
+    let mut negative = fixture("Prague");
+    negative["blocks"][0]["expectException"] = json!("BlockException.RLP_STRUCTURES_ENCODING");
+    let mut chain = fixture("Osaka");
+    chain["blocks"] = json!([{"rlp": "0xff"}, {"rlp": "0xff"}]);
+    let input = json!({
+        "negative": negative,
+        "chain": chain,
+        "transition": fixture("PragueToOsakaAtTime15k"),
+        "unsupported": fixture("Frontier")
+    });
+    let output = parse_file("skipped", &input.to_string(), &[]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout.contains("Stateless validation: 0 passed, 0 failed, 4 skipped"));
 }
 
 #[test]
@@ -75,7 +159,7 @@ fn discovery_parses_each_json_path_once_in_sorted_order() {
     .unwrap();
     fs::write(
         dir.join("a.json"),
-        json!({"same": fixture("Osaka")}).to_string(),
+        json!({"same": cancun_fixture(0)}).to_string(),
     )
     .unwrap();
     fs::write(dir.join("nested/notes.txt"), "").unwrap();
@@ -98,7 +182,7 @@ fn discovery_parses_each_json_path_once_in_sorted_order() {
     let mut lines = stdout.lines();
 
     assert!(output.status.success(), "{stderr}");
-    assert_eq!(lines.next(), Some("a.json::same [Osaka]"));
+    assert_eq!(lines.next(), Some("a.json::same [Cancun]"));
     assert_eq!(
         lines.next().unwrap(),
         format!("{}::same [Frontier]", nested.display())
@@ -108,12 +192,12 @@ fn discovery_parses_each_json_path_once_in_sorted_order() {
     assert!(
         stdout.contains("Fixtures matched: 2 (1 on supported networks, 1 on unsupported networks)")
     );
-    assert!(stdout.contains("No blocks were executed."));
+    assert!(stdout.contains("Stateless validation: 1 passed, 0 failed, 1 skipped"));
 }
 
 #[test]
 fn filters_match_the_name_substring_and_exact_network_together() {
-    let mut transition = fixture("PragueToOsakaAtTime15k");
+    let mut transition = fixture("ParisToShanghaiAtTime15k");
     transition["blocks"] = json!([
         {"rlp": "0x01"},
         {"rlp": "0xff", "expectException": "BlockException.RLP_STRUCTURES_ENCODING"},
@@ -124,30 +208,31 @@ fn filters_match_the_name_substring_and_exact_network_together() {
     ]);
     let input = json!({
         "first_blob_case": transition,
-        "second_blob_case": fixture("Prague"),
-        "different_case": fixture("PragueToOsakaAtTime15k")
+        "second_blob_case": cancun_fixture(0),
+        "different_case": fixture("ParisToShanghaiAtTime15k")
     })
     .to_string();
     let output = parse_file(
         "filters",
         &input,
-        &["-n", "blob", "--network", "PragueToOsakaAtTime15k", "-v"],
+        &["-n", "blob", "--network", "ParisToShanghaiAtTime15k", "-v"],
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
 
-    assert!(output.status.success());
-    assert!(stdout.contains("::first_blob_case [PragueToOsakaAtTime15k]"));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout.contains("Stateless validation: 0 passed, 0 failed, 1 skipped"));
+    assert!(stdout.contains("::first_blob_case [ParisToShanghaiAtTime15k]"));
     assert!(!stdout.contains("second_blob_case"));
     assert!(!stdout.contains("different_case"));
     assert!(stdout.contains("Fixtures parsed: 3"));
     assert!(stdout.contains("Fixtures matched: 1"));
     assert!(stdout.contains("Blocks in matched fixtures: 3 (expected rejections: 2)"));
 
-    let output = parse_file("filters", &input, &["--network", "Prague", "-v"]);
+    let output = parse_file("filters", &input, &["--network", "Cancun", "-v"]);
     let stdout = String::from_utf8(output.stdout).unwrap();
 
     assert!(output.status.success());
-    assert!(stdout.contains("::second_blob_case [Prague]"));
+    assert!(stdout.contains("::second_blob_case [Cancun]"));
     assert!(stdout.contains("Fixtures matched: 1"));
 }
 
@@ -208,12 +293,12 @@ fn paths_resolving_to_the_same_file_are_parsed_once_and_file_symlinks_are_follow
     fs::create_dir(dir.join("links")).unwrap();
     fs::write(
         dir.join("a.json"),
-        json!({"local": fixture("Osaka")}).to_string(),
+        json!({"local": cancun_fixture(0)}).to_string(),
     )
     .unwrap();
     fs::write(
         outside.join("b.json"),
-        json!({"linked": fixture("Prague")}).to_string(),
+        json!({"linked": cancun_fixture(0)}).to_string(),
     )
     .unwrap();
     symlink("../a.json", dir.join("links/to-a.json")).unwrap();
@@ -232,8 +317,8 @@ fn paths_resolving_to_the_same_file_are_parsed_once_and_file_symlinks_are_follow
     let mut lines = stdout.lines();
 
     assert!(output.status.success(), "{stderr}");
-    assert_eq!(lines.next(), Some("./a.json::local [Osaka]"));
-    assert_eq!(lines.next(), Some("./links/to-b.json::linked [Prague]"));
+    assert_eq!(lines.next(), Some("./a.json::local [Cancun]"));
+    assert_eq!(lines.next(), Some("./links/to-b.json::linked [Cancun]"));
     assert_eq!(lines.next(), Some("JSON files: 2"));
 }
 
@@ -262,8 +347,8 @@ fn a_dangling_json_symlink_is_an_error() {
 
 #[test]
 fn post_state_or_its_hash_is_required_exactly_once() {
-    let hash = format!("0x{}", "11".repeat(32));
-    let mut by_hash = fixture("Prague");
+    let hash = EMPTY_ROOT_HASH;
+    let mut by_hash = cancun_fixture(0);
     by_hash.as_object_mut().unwrap().remove("postState");
     by_hash["postStateHash"] = json!(hash);
     let output = parse_file("post-hash", &json!({"case": by_hash}).to_string(), &[]);
@@ -296,8 +381,9 @@ fn amsterdam_fields_are_accepted_and_unknown_fields_rejected() {
     let output = parse_file("amsterdam", &json!({"case": case.clone()}).to_string(), &[]);
     let stdout = String::from_utf8(output.stdout).unwrap();
 
-    assert!(output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     assert!(stdout.contains("0 on supported networks, 1 on unsupported networks"));
+    assert!(stdout.contains("Stateless validation: 0 passed, 0 failed, 1 skipped"));
 
     case["genesisBlockHeader"]["futureField"] = json!("0x00");
     let output = parse_file("future", &json!({"case": case}).to_string(), &[]);

@@ -99,7 +99,7 @@ fn main() -> Result<(), String> {
         .get_matches();
 
     if let Some(matches) = matches.subcommand_matches("block") {
-        return block::parse(matches);
+        return block::run(matches);
     }
 
     if let Some(matches) = matches.subcommand_matches("vm") {

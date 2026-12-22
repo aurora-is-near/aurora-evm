@@ -66,7 +66,9 @@ pub fn recover_block(block: Block) -> Result<RecoveredBlock, SenderRecoveryError
         .iter()
         .enumerate()
         .map(|(index, transaction)| {
-            recover_public_key(transaction, index, &mut stream)?.address(index)
+            transaction
+                .recover_public_key_in(index, &mut stream)?
+                .address(index)
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(pair_with_senders(block, senders))
@@ -113,31 +115,44 @@ fn pair_with_senders(block: Block, senders: Vec<H160>) -> RecoveredBlock {
     RecoveredBlock::new_unhashed_unchecked(block, senders)
 }
 
-/// Recovers the public key determined solely by the transaction's signed fields.
-fn recover_public_key(
-    transaction: &SignedTxEnvelope,
-    index: usize,
-    rlp_stream: &mut rlp::RlpStream,
-) -> Result<UncompressedPublicKey, SenderRecoveryError> {
-    // EIP-2 first: `(r, n - s)` at the opposite parity recovers the *same* key, so recovery alone
-    // would accept a malleable signature and yield the same sender under a different hash.
-    if !transaction.signature().is_s_normalized() {
-        return Err(SenderRecoveryError::SignatureSNotNormalized { index });
+impl SignedTxEnvelope {
+    /// Recovers the signer's uncompressed public key from this transaction's signature.
+    ///
+    /// # Errors
+    /// Returns [`SenderRecoveryError`] with the supplied transaction `index` if the signature
+    /// violates EIP-2 or no key can be recovered.
+    pub fn recover_public_key(
+        &self,
+        index: usize,
+    ) -> Result<UncompressedPublicKey, SenderRecoveryError> {
+        self.recover_public_key_in(index, &mut rlp::RlpStream::new())
     }
 
-    let message = libsecp256k1::Message::parse(&transaction.signature_hash_in(rlp_stream).0);
-    let signature =
-        libsecp256k1::Signature::parse_standard_slice(&transaction.signature().rs_bytes())
+    /// Reuses a stream created with [`rlp::RlpStream::new`] and reports the transaction's block index.
+    fn recover_public_key_in(
+        &self,
+        index: usize,
+        rlp_stream: &mut rlp::RlpStream,
+    ) -> Result<UncompressedPublicKey, SenderRecoveryError> {
+        // EIP-2 first: `(r, n - s)` at the opposite parity recovers the *same* key, so recovery alone
+        // would accept a malleable signature and yield the same sender under a different hash.
+        if !self.signature().is_s_normalized() {
+            return Err(SenderRecoveryError::SignatureSNotNormalized { index });
+        }
+
+        let message = libsecp256k1::Message::parse(&self.signature_hash_in(rlp_stream).0);
+        let signature = libsecp256k1::Signature::parse_standard_slice(&self.signature().rs_bytes())
             .map_err(|_| SenderRecoveryError::InvalidSignature { index })?;
-    // `parse` accepts `0..=3`; `y_parity` is a `bool`, so the `r + n` wraparound that ids `2` and
-    // `3` denote — which `verify` tolerates but `ecrecover` forbids — is unrepresentable here.
-    let recovery_id = libsecp256k1::RecoveryId::parse(u8::from(transaction.signature().y_parity))
-        .map_err(|_| SenderRecoveryError::InvalidSignature { index })?;
-    let key = libsecp256k1::recover(&message, &signature, &recovery_id)
-        .map_err(|_| SenderRecoveryError::InvalidSignature { index })?;
-    // `serialize` normalizes the point and writes the `0x04` tag, so these 65 bytes are canonical
-    // and comparable with a supplied key however that one was produced.
-    Ok(UncompressedPublicKey(key.serialize()))
+        // `parse` accepts `0..=3`; `y_parity` is a `bool`, so the `r + n` wraparound that ids `2` and
+        // `3` denote — which `verify` tolerates but `ecrecover` forbids — is unrepresentable here.
+        let recovery_id = libsecp256k1::RecoveryId::parse(u8::from(self.signature().y_parity))
+            .map_err(|_| SenderRecoveryError::InvalidSignature { index })?;
+        let key = libsecp256k1::recover(&message, &signature, &recovery_id)
+            .map_err(|_| SenderRecoveryError::InvalidSignature { index })?;
+        // `serialize` normalizes the point and writes the `0x04` tag, so these 65 bytes are canonical
+        // and comparable with a supplied key however that one was produced.
+        Ok(UncompressedPublicKey(key.serialize()))
+    }
 }
 
 /// Recovers one transaction's signer, requires it to be `pub_key`, and returns its address.
@@ -150,7 +165,7 @@ fn recover_and_check_sender(
     // The supplied key's own tag is checked first, so a malformed hint stays distinguishable from a
     // merely mismatching one.
     pub_key.address(index)?;
-    let recovered = recover_public_key(transaction, index, rlp_stream)?;
+    let recovered = transaction.recover_public_key_in(index, rlp_stream)?;
     if recovered != *pub_key {
         return Err(SenderRecoveryError::VerificationFailed { index });
     }
@@ -320,6 +335,21 @@ mod tests {
             },
             BlockBody::new(transactions, None),
         )
+    }
+
+    #[test]
+    fn public_key_recovery_matches_the_fixture_with_or_without_a_shared_buffer() {
+        let mut stream = rlp::RlpStream::new();
+
+        for (index, vector) in vectors().into_iter().enumerate() {
+            let transaction = SignedTxEnvelope::decode_2718(vector.raw).unwrap();
+            let expected = UncompressedPublicKey(vector.public_key);
+            let key = transaction.recover_public_key(index);
+            let reused = transaction.recover_public_key_in(index, &mut stream);
+
+            assert_eq!(key, Ok(expected), "{}", vector.name);
+            assert_eq!(reused, Ok(expected), "{}", vector.name);
+        }
     }
 
     #[test]

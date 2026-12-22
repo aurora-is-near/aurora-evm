@@ -36,6 +36,8 @@ hex = "0.4"
 serde_json = "1.0"
 
 [features]
+# Full-state witnesses and sender key hints for fixture runners.
+test-utils = ["aurora-evm-trie/test-utils"]
 # Opt-in phase boundaries for the isolated guest benchmark; no clock or zkVM dependency.
 profiling = []
 # Match the trie backend; zkVM acceleration patches are owned by the guest manifest.

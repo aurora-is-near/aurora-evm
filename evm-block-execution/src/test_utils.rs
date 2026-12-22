@@ -9,9 +9,11 @@ use aurora_evm_trie::sparse::reference::hashed_nodes;
 use primitive_types::{H160, H256, U256};
 use std::collections::BTreeMap;
 
-/// Every hashed node of the state and storage tries over `accounts`, plus every code, as a
-/// witness would list them — a superset of what any block over this state needs. Returns the
-/// state root the witness proves.
+/// Builds a full witness from `accounts` and returns the state root it proves.
+///
+/// The witness includes every hashed state and storage trie node and every non-empty
+/// contract code. The caller supplies the ancestor headers.
+#[must_use]
 pub fn witness_of(accounts: &BTreeMap<H160, MemoryAccount>) -> (H256, ExecutionWitness) {
     let mut nodes = Vec::new();
     let mut codes = Vec::new();

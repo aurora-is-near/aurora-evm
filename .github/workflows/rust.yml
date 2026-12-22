@@ -187,7 +187,7 @@ jobs:
           fi
           tar -xzf ethereum-spec-tests.tar.gz -C ethereum-spec-tests "${fixtures[@]}"
 
-      - name: Check parsed blockchain fixtures against the EEST index
+      - name: Check the EEST index and validate single-block fixtures
         if: matrix.arch == '64-bit'
         shell: bash
         run: |
