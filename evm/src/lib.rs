@@ -27,7 +27,7 @@ pub mod prelude {
     };
 }
 
-pub use core::*;
+// The runtime also re-exports the core types.
 pub use runtime::*;
 
 #[cfg(feature = "tracing")]
@@ -51,7 +51,7 @@ pub mod core;
 pub mod executor;
 pub mod gasometer;
 mod macros;
-pub mod maybe_borrowed;
+mod maybe_borrowed;
 pub mod runtime;
 
 #[test]

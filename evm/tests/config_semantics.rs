@@ -67,6 +67,58 @@ fn presets_enable_staticcall_and_eip2_after_frontier() {
 }
 
 #[test]
+fn designated_invalid_opcode_reports_its_own_error_on_every_fork() {
+    for config in [
+        Config::frontier(),
+        Config::istanbul(),
+        Config::berlin(),
+        Config::london(),
+        Config::merge(),
+        Config::shanghai(),
+        Config::cancun(),
+        Config::prague(),
+        Config::osaka(),
+    ] {
+        // 0xfe is the designated invalid instruction; 0x0c was never assigned.
+        for (byte, error) in [
+            (0xfe, ExitError::DesignatedInvalid),
+            (0x0c, ExitError::InvalidCode(Opcode(0x0c))),
+        ] {
+            let vicinity = vicinity();
+            let backend = MemoryBackend::new(
+                &vicinity,
+                BTreeMap::from([
+                    (CALLER, MemoryAccount::default()),
+                    (
+                        CONTRACT,
+                        MemoryAccount {
+                            code: vec![byte],
+                            ..MemoryAccount::default()
+                        },
+                    ),
+                ]),
+            );
+            let limit = 100_000;
+            let state = MemoryStackState::new(StackSubstateMetadata::new(limit, &config), &backend);
+            let mut executor = StackExecutor::new_with_precompiles(state, &config, &());
+            let (reason, output) = executor.transact_call(
+                CALLER,
+                CONTRACT,
+                U256::zero(),
+                Vec::new(),
+                limit,
+                Vec::new(),
+                Vec::new(),
+            );
+
+            assert_eq!(reason, ExitReason::Error(error));
+            assert_eq!(output, b"");
+            assert_eq!(executor.used_gas(), limit);
+        }
+    }
+}
+
+#[test]
 fn staticcall_never_charges_for_a_new_account() {
     // EIP-214: STATICCALL transfers no value and never pays NEW_ACCOUNT, even with
     // the pre-EIP-161 existence rule independently selected by a custom Config.
@@ -474,7 +526,7 @@ fn frontier_create_opcode_deposit_boundary_preserves_applied_state() {
 #[test]
 fn frontier_deposit_policy_does_not_mask_other_creation_errors() {
     let cases = [
-        (vec![0xfe], ExitError::InvalidCode(Opcode::INVALID)),
+        (vec![0xfe], ExitError::DesignatedInvalid),
         (INIT.to_vec(), ExitError::CreateContractLimit),
         // Return one byte, 0xef, forbidden independently by EIP-3541.
         (

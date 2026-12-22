@@ -119,7 +119,7 @@ pub enum ExitError {
     /// An opcode accesses memory region, but the region is invalid.
     #[cfg_attr(feature = "with-codec", codec(index = 3))]
     InvalidRange,
-    /// Encountered the designated invalid opcode.
+    /// Encountered the designated invalid opcode, `INVALID` (`0xfe`).
     #[cfg_attr(feature = "with-codec", codec(index = 4))]
     DesignatedInvalid,
     /// Call stack is too deep (runtime).

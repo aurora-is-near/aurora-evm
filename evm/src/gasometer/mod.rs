@@ -45,7 +45,6 @@ mod call_pricing_tests;
 mod consts;
 mod costs;
 mod memory;
-mod utils;
 
 pub(crate) use costs::{call_checks_account, code_deposit_cost};
 
@@ -1143,12 +1142,10 @@ pub(crate) fn dynamic_opcode_cost<H: Handler>(
             if len == 0 {
                 None
             } else {
+                let dst = stack.peek_usize(0)?;
+                let src = stack.peek_usize(1)?;
                 Some(MemoryCost {
-                    offset: {
-                        let src = stack.peek_usize(0)?;
-                        let dst = stack.peek_usize(1)?;
-                        max(src, dst)
-                    },
+                    offset: max(dst, src),
                     len,
                 })
             }
@@ -1210,8 +1207,7 @@ impl Inner<'_> {
 
         let end = from.checked_add(len).ok_or(ExitError::OutOfGas)?;
 
-        let rem = end % 32;
-        let new = if rem == 0 { end / 32 } else { end / 32 + 1 };
+        let new = end.div_ceil(32);
 
         Ok(max(self.memory_gas, memory::memory_gas(new)?))
     }
@@ -1238,25 +1234,25 @@ impl Inner<'_> {
                 delegated_designator_is_cold,
                 new_account_charged,
                 ..
-            } => costs::call_cost(
-                value,
+            } => costs::CallCost {
                 target_is_cold,
                 delegated_designator_is_cold,
+                transfers_value: !value.is_zero(),
                 new_account_charged,
-                self.config,
-            )?,
+            }
+            .gas(self.config)?,
             GasCost::CallCode {
                 value,
                 target_is_cold,
                 delegated_designator_is_cold,
                 ..
-            } => costs::call_cost(
-                value,
+            } => costs::CallCost {
                 target_is_cold,
                 delegated_designator_is_cold,
-                false,
-                self.config,
-            )?,
+                transfers_value: !value.is_zero(),
+                new_account_charged: false,
+            }
+            .gas(self.config)?,
             GasCost::DelegateCall {
                 target_is_cold,
                 delegated_designator_is_cold,
@@ -1266,13 +1262,13 @@ impl Inner<'_> {
                 target_is_cold,
                 delegated_designator_is_cold,
                 ..
-            } => costs::call_cost(
-                U256_ZERO,
+            } => costs::CallCost {
                 target_is_cold,
                 delegated_designator_is_cold,
-                false,
-                self.config,
-            )?,
+                transfers_value: false,
+                new_account_charged: false,
+            }
+            .gas(self.config)?,
 
             GasCost::Suicide {
                 value,
@@ -1299,6 +1295,8 @@ impl Inner<'_> {
             GasCost::Base => u64::from(consts::G_BASE),
             GasCost::VeryLow => u64::from(consts::G_VERYLOW),
             GasCost::Low => u64::from(consts::G_LOW),
+            // Yellow Paper, Appendix H.2: 0xfe is the designated invalid instruction.
+            GasCost::Invalid(Opcode::INVALID) => return Err(ExitError::DesignatedInvalid),
             GasCost::Invalid(opcode) => return Err(ExitError::InvalidCode(opcode)),
 
             GasCost::ExtCodeSize { target_is_cold } => costs::non_delegated_access_cost(
@@ -1322,7 +1320,7 @@ impl Inner<'_> {
                 self.config,
             ),
             GasCost::BlockHash => u64::from(consts::G_BLOCKHASH),
-            GasCost::WarmStorageRead => costs::storage_read_warm(self.config),
+            GasCost::WarmStorageRead => self.config.gas_storage_read_warm,
         })
     }
 
@@ -1488,17 +1486,6 @@ pub enum GasCost {
     WarmStorageRead,
 }
 
-/// Storage opcode will access. Used for tracking accessed storage (EIP-2929).
-#[derive(Debug, Clone, Copy)]
-pub enum StorageTarget {
-    /// No storage access
-    None,
-    /// Accessing address
-    Address(H160),
-    /// Accessing storage slot within an address
-    Slot(H160, H256),
-}
-
 /// Memory cost.
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryCost {
@@ -1580,6 +1567,74 @@ mod event_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exp_charges_for_the_significant_bytes_of_the_exponent() {
+        for (config, byte_price) in [(Config::frontier(), 10), (Config::osaka(), 50)] {
+            let meter = Gasometer::new(1_000_000, &config);
+            let price = |power| meter.gas_cost(GasCost::Exp { power }, meter.gas());
+
+            assert_eq!(price(U256_ZERO), Ok(10));
+
+            for byte in 0..32 {
+                let power = U256::one() << (8 * byte);
+
+                assert_eq!(price(power - 1), Ok(10 + byte * byte_price));
+                assert_eq!(price(power), Ok(10 + (byte + 1) * byte_price));
+            }
+        }
+    }
+
+    #[test]
+    fn word_prices_round_up_but_logs_charge_per_byte() {
+        let config = Config::prague();
+        let meter = Gasometer::new(1_000_000, &config);
+        let price = |cost| meter.gas_cost(cost, meter.gas());
+
+        for (bytes, words) in [(0, 0), (1, 1), (31, 1), (32, 1), (33, 2)] {
+            let len = U256::from(bytes);
+            let copy = GasCost::ExtCodeCopy {
+                len,
+                target_is_cold: true,
+            };
+
+            assert_eq!(price(GasCost::VeryLowCopy { len }), Ok(3 + 3 * words));
+            assert_eq!(price(copy), Ok(2_600 + 3 * words));
+            assert_eq!(price(GasCost::Sha3 { len }), Ok(30 + 6 * words));
+            assert_eq!(
+                price(GasCost::Create2 { len }),
+                Ok(32_000 + (6 + 2) * words)
+            );
+            assert_eq!(price(GasCost::Log { n: 2, len }), Ok(1_125 + 8 * bytes));
+        }
+    }
+
+    #[test]
+    fn copy_price_checks_the_gas_total_not_the_byte_length() {
+        let config = Config::prague();
+        let meter = Gasometer::new(u64::MAX, &config);
+        let price = |len| meter.gas_cost(GasCost::VeryLowCopy { len }, u64::MAX);
+
+        // The last affordable word ends beyond u64::MAX bytes.
+        let last = U256::from((u64::MAX - 3) / 3) * 32;
+
+        assert_eq!(price(last), Ok(u64::MAX));
+        assert_eq!(price(last + 1), Err(ExitError::OutOfGas));
+        assert_eq!(price(U256::MAX), Err(ExitError::OutOfGas));
+    }
+
+    #[test]
+    fn designated_invalid_opcode_fails_with_its_own_error() {
+        let config = Config::prague();
+        let meter = Gasometer::new(1_000_000, &config);
+        let price = |opcode| meter.gas_cost(GasCost::Invalid(opcode), meter.gas());
+
+        assert_eq!(price(Opcode::INVALID), Err(ExitError::DesignatedInvalid));
+        assert_eq!(
+            price(Opcode(0x0c)),
+            Err(ExitError::InvalidCode(Opcode(0x0c)))
+        );
+    }
 
     #[test]
     fn stipend_can_return_all_opcode_gas_but_not_memory_gas() {
