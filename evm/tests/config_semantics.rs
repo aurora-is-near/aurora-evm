@@ -1,4 +1,4 @@
-//! Config-level EIP-214 and EIP-2 regressions, including EELS Frontier code deposit.
+//! Config-level regressions for EIP-214, EIP-2 and EIP-2929 system call access costs.
 //!
 //! Deposit boundaries were cross-checked against EELS abbe05777ab8: Frontier and
 //! Homestead creation messages, plus CREATE with the unmodified Frontier rules.
@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 
 #[path = "config_semantics/static_calls.rs"]
 mod static_calls;
+#[path = "config_semantics/system_calls.rs"]
+mod system_calls;
 
 const CALLER: H160 = H160([0xca; 20]);
 const CONTRACT: H160 = H160([0xcc; 20]);

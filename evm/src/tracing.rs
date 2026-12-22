@@ -23,6 +23,16 @@ pub trait EventListener {
     fn event(&mut self, event: Event<'_>);
 }
 
+/// Executor transaction and frame events, independent of bytecode steps.
+///
+/// A `Transact*` event announces an attempt, not an extra frame:
+///
+/// - Before `Transact*`, rejection emits no executor events. This includes an exhausted
+///   sender nonce in `transact_create` and oversized initcode in `transact_create2`.
+/// - After `Transact*` but before the root `Call` or `Create`, rejection emits one
+///   [`Exit`](Self::Exit) with the returned error and empty output. No frame gas was assigned.
+/// - Once the root attempt starts, its `Exit` also ends the transaction. Each nested
+///   `Call` or `Create` has its own `Exit`, in stack order.
 #[derive(Debug, Copy, Clone)]
 pub enum Event<'a> {
     Call {
@@ -102,7 +112,15 @@ pub(crate) fn with<F: FnOnce(&mut (dyn EventListener + 'static))>(f: F) {
     listener::with(f);
 }
 
-/// Run closure with provided listener.
+/// Deliver executor events to `new` for the duration of `f`. The `'static` bound applies to
+/// the listener type, not the borrow. Runtime and gasometer listeners have separate scopes.
+///
+/// A nested `using` temporarily replaces the outer listener and restores it on return or
+/// unwind. From an `event` callback, install a different listener before running another
+/// execution: dispatching to the already borrowed listener panics.
+///
+/// With `std` the scope is thread-local. Without `std`, `environmental` uses global storage:
+/// run traced execution on a single thread, even when no listener is installed.
 pub fn using<R, F: FnOnce() -> R>(new: &mut (dyn EventListener + 'static), f: F) -> R {
     listener::using(new, f)
 }

@@ -1,4 +1,4 @@
-use crate::backend::Backend;
+use crate::backend::{Backend, Basic};
 use crate::core::utils::{U64_MAX, U256_ZERO};
 use crate::core::{ExitFatal, InterpreterHandler, JumpDestCache, Machine};
 use crate::executor::stack::precompile::{
@@ -122,6 +122,18 @@ impl Authorization {
         code.extend(self.address.as_bytes());
         code
     }
+}
+
+/// EIP-161 emptiness of an authority, decided from what steps 5 and 6 of the EIP-7702
+/// authorization procedure have already read: its basic fields and its own code.
+///
+/// Step 7, the refund for an authority that is not empty, therefore asks the state nothing
+/// more. The result must equal [`StackState::is_empty`] for the same account at the same
+/// moment. `Basic` is destructured in full, so a new account field cannot be overlooked here.
+pub const fn is_authority_account_empty(basic: Basic, code: &[u8]) -> bool {
+    let Basic { balance, nonce } = basic;
+
+    balance.is_zero() && nonce.is_zero() && code.is_empty()
 }
 
 #[derive(Default, Clone, Debug)]
@@ -354,6 +366,8 @@ pub trait StackState<'config>: Backend {
     fn log(&mut self, address: H160, topics: Vec<H256>, data: Vec<u8>);
     fn set_deleted(&mut self, address: H160);
     fn set_created(&mut self, address: H160);
+    /// Replaces the account's code. For delegation-cache handling in the in-memory state, see
+    /// [`MemoryStackSubstate::set_code`](super::MemoryStackSubstate::set_code).
     fn set_code(&mut self, address: H160, code: Vec<u8>);
     /// # Errors
     /// Return `ExitError`
@@ -420,12 +434,32 @@ pub trait StackState<'config>: Backend {
 }
 
 /// Stack-based executor.
+///
+/// The `transact_*` methods execute a message, not a signed envelope, and do not
+/// validate it. Under Ethereum rules the host must reject an invalid transaction
+/// before calling them: check the sender, nonce, gas limits and funds for value
+/// plus fees. The host also handles fee settlement and initializes the root
+/// gasometer with the same gas limit it passes to the method.
+///
+/// A transaction that fails those checks still produces a journal, and its effects
+/// are not uniform. Insufficient funds for the transfer are detected *after* the
+/// sender nonce is incremented for a call but *before* it is incremented for a
+/// creation. Insufficient intrinsic gas and
+/// [EIP-3860: Limit and meter initcode](https://eips.ethereum.org/EIPS/eip-3860)
+/// size rejections exhaust the gasometer before the nonce changes. A host that
+/// applies such a journal takes these effects as they are: a rejection that leaves
+/// the nonce unchanged lets the same signed transaction be charged again. In
+/// contrast, a valid transaction that reverts during execution still advances the
+/// sender nonce.
 pub struct StackExecutor<'config, 'precompiles, S, P> {
     config: &'config Config,
     state: S,
     precompile_set: &'precompiles P,
     /// Shared by nested calls, including precompile subcalls, until the root execution ends.
     jump_dests: JumpDestCache,
+    /// Disables implicit precompile warmth for the entire system call tree.
+    /// The journal still tracks actual accesses and rolls them back on revert.
+    system_call_active: bool,
 }
 
 impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
@@ -452,6 +486,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             state,
             precompile_set,
             jump_dests: JumpDestCache::new(),
+            system_call_active: false,
         }
     }
 
@@ -469,7 +504,9 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         self.state
     }
 
-    /// Create a substate executor from the current executor.
+    /// Open a child substate with its own gasometer. When driving frames manually,
+    /// reserve `gas_limit` on the parent first: this method does not debit it,
+    /// but [`Self::exit_substate`] credits unused child gas on success or revert.
     pub fn enter_substate(&mut self, gas_limit: u64, is_static: bool) {
         self.state.enter(gas_limit, is_static);
     }
@@ -497,7 +534,14 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         }
     }
 
-    /// Execute the runtime until it returns.
+    /// Run a caller-supplied root in the current substate, driving nested calls
+    /// and creations through completion. Use this instead of calling
+    /// [`Runtime::run`] directly with this executor: only the executor can access
+    /// the child runtimes inside its interrupts.
+    ///
+    /// This does not open or settle the root substate, even on failure. The host
+    /// owns that boundary. Use the `transact_*` methods for transaction setup,
+    /// including intrinsic gas and sender nonce handling.
     pub fn execute(&mut self, runtime: &mut Runtime) -> ExitReason {
         let mut call_stack: SmallVec<[TaggedRuntime; DEFAULT_CALL_STACK_CAPACITY]> =
             smallvec!(TaggedRuntime {
@@ -629,7 +673,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         gasometer.record_transaction(transaction_cost)
     }
 
-    /// Execute a `CREATE` transaction.
+    /// Execute a `CREATE` transaction. See [`StackExecutor`] for host validation.
     pub fn transact_create(
         &mut self,
         caller: H160,
@@ -676,7 +720,9 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         self.finish_root(capture, |interrupt| interrupt.0)
     }
 
-    /// Same as `CREATE` but uses a specified address for created smart contract.
+    /// Create at a host-supplied address. In addition to [`StackExecutor`]'s
+    /// preconditions, the host must enforce any applicable initcode size limit:
+    /// this extension charges the EIP-3860 word cost when enabled but does not check size.
     #[cfg(feature = "create-fixed")]
     pub fn transact_create_fixed(
         &mut self,
@@ -714,7 +760,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         self.finish_root(capture, |interrupt| interrupt.0)
     }
 
-    /// Execute a `CREATE2` transaction.
+    /// Execute a `CREATE2` transaction. See [`StackExecutor`] for host validation.
     #[allow(clippy::too_many_arguments)]
     pub fn transact_create2(
         &mut self,
@@ -729,7 +775,9 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             && init_code.len() > limit
         {
             self.state.metadata_mut().gasometer.fail();
-            return emit_exit!(ExitError::CreateContractLimit.into(), Vec::new());
+            // No transaction start was emitted: deriving its address would hash
+            // rejected initcode. Do not send an unmatched Exit.
+            return (ExitError::CreateContractLimit.into(), Vec::new());
         }
 
         let code_hash =
@@ -769,7 +817,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         self.finish_root(capture, |interrupt| interrupt.0)
     }
 
-    /// Execute a `CALL` transaction with a given parameters
+    /// Execute a `CALL` transaction. See [`StackExecutor`] for host validation.
     ///
     /// ## Notes
     /// - `access_list` associated to [EIP-2930: Optional access lists](https://eips.ethereum.org/EIPS/eip-2930)
@@ -794,7 +842,7 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         });
 
         if self.nonce(caller) >= U64_MAX {
-            return (ExitError::MaxNonce.into(), Vec::new());
+            return emit_exit!(ExitError::MaxNonce.into(), Vec::new());
         }
 
         let transaction_cost =
@@ -806,13 +854,13 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         }
 
         if let Err(e) = self.state.inc_nonce(caller) {
-            return (e.into(), Vec::new());
+            return emit_exit!(e.into(), Vec::new());
         }
 
         self.warm_addresses_and_storage(caller, address, access_list);
         // EIP-7702 processes authorizations after incrementing the transaction sender's nonce.
         if let Err(e) = self.authorized_accounts(authorization_list) {
-            return (e.into(), Vec::new());
+            return emit_exit!(e.into(), Vec::new());
         }
 
         let context = Context {
@@ -838,18 +886,25 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         self.finish_root(capture, |interrupt| interrupt.0)
     }
 
-    /// Execute a system-level call as defined by EIP-4788, EIP-2935, EIP-7002, EIP-7251,
-    /// and future EIPs.
+    /// Execute a protocol call before or after the block's user transactions.
     ///
-    /// System calls are made by the protocol itself at the start of each block, before any user
-    /// transactions are processed. They follow the call semantics of a regular `CALL` with these
-    /// specific properties:
+    /// Before transactions:
+    /// - [EIP-4788: Beacon block root in the EVM](https://eips.ethereum.org/EIPS/eip-4788)
+    /// - [EIP-2935: Serve historical block hashes from state](https://eips.ethereum.org/EIPS/eip-2935)
+    ///
+    /// After transactions:
+    /// - [EIP-7002: Execution layer triggerable withdrawals](https://eips.ethereum.org/EIPS/eip-7002)
+    /// - [EIP-7251: Increase the MAX_EFFECTIVE_BALANCE](https://eips.ethereum.org/EIPS/eip-7251)
+    ///
+    /// Give each call a fresh state: `30_000_000` gas, empty address and storage access sets,
+    /// and empty transient storage. This method neither clears existing entries nor prewarms
+    /// the caller, target, coinbase or precompiles. A precompile is cold until first accessed.
+    /// Child frames inherit warm addresses and slots, but pass new accesses back only on success.
+    ///
     /// - `caller` is the protocol-defined `SYSTEM_ADDRESS` (`0xfffffffffffffffffffffffffffffffffffffffe`).
     /// - `value` is always zero — no ETH is transferred.
     /// - `address` — the system contract to call (e.g. the `beacon_root` or `blockhash` contract).
-    /// - `data` — ABI-encoded call data passed to the system contract.
-    /// - **Gas limit** is implicitly inherited from the executor's `metadata`. According to EIPs,
-    ///   the host must initialize the executor with exactly `30_000_000` gas prior to this call.
+    /// - `data` is the input specified by the protocol, which may be empty.
     ///
     /// Additional behavioral overrides:
     /// - No `Transfer` is performed: balance checks on the caller are skipped entirely.
@@ -867,8 +922,13 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             apparent_value: U256::zero(),
         };
 
+        // `call_inner` can run a precompile immediately or return a runtime for `finish_root`.
+        // Restore ordinary pricing only after the root and all its children have exited.
+        self.system_call_active = true;
         let capture = self.call_inner(address, None, data, None, false, false, false, context);
-        self.finish_root(capture, |interrupt| interrupt.0)
+        let outcome = self.finish_root(capture, |interrupt| interrupt.0);
+        self.system_call_active = false;
+        outcome
     }
 
     /// Returns the transaction's used gas, or a candidate limit when [`Config::estimate`] is set.
@@ -1013,7 +1073,8 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
     /// 4. Add `authority` to `accessed_addresses`
     /// 5. Verify the code of `authority` is either empty or already delegated.
     /// 6. Verify the `nonce` of `authority` is equal to `nonce` (of address).
-    /// 7. Add `PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST` gas to the global refund counter if authority is not empty.
+    /// 7. Add `PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST` to the gas refund counter
+    ///    if the authority is not empty under EIP-161.
     /// 8. Set the code of `authority` to be `0xef0100 || address`. This is a delegation designation.
     /// 9. Increase the `nonce` of `authority` by one.
     ///
@@ -1057,12 +1118,13 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             }
 
             // 6. Verify the nonce of authority is equal to nonce.
-            if state.basic(authority.authority).nonce != U256::from(authority.nonce) {
+            let basic = state.basic(authority.authority);
+            if basic.nonce != U256::from(authority.nonce) {
                 continue;
             }
 
-            // 7. Refund PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST if authority is not empty.
-            if !state.is_empty(authority.authority) {
+            // 7. Count this authority for the refund if its pre-update state is not empty.
+            if !is_authority_account_empty(basic, &authority_code) {
                 refunded_accounts += 1;
             }
             // 8. Set the code of authority to be `0xef0100 || address`. This is a delegation designation.
@@ -1119,6 +1181,9 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         Ok(gas_limit)
     }
 
+    /// Start a creation without implicitly warming the creator.
+    /// Ordinary transactions prewarm the sender and target. Nested CALLs and creations
+    /// warm their destinations before entry, but a system call can start with a cold creator.
     fn create_inner(
         &mut self,
         caller: H160,
@@ -1160,10 +1225,10 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
             return Capture::Exit((ExitError::OutOfFund.into(), Vec::new()));
         }
 
-        // Warm address for EIP-2929: only after the depth and balance checks have passed
-        self.state
-            .metadata_mut()
-            .access_addresses([caller, address].iter().copied());
+        // EIP-2929: warm only the destination. Do not prewarm a cold `caller`.
+        // Record it after the nonce, depth and balance checks but in the creating frame,
+        // so a collision or initcode revert cannot undo the access.
+        self.state.metadata_mut().access_address(address);
 
         let gas_limit = try_or_fail!(self.calc_gas_limit_and_record(target_gas, take_l64));
 
@@ -1189,8 +1254,11 @@ impl<'config, 'precompiles, S: StackState<'config>, P: PrecompileSet>
         self.enter_substate(gas_limit, false);
 
         // Check nonce and increment it for created address after  entering substate
-        if self.config.create_increase_nonce {
-            try_or_fail!(self.state.inc_nonce(address));
+        if self.config.create_increase_nonce
+            && let Err(error) = self.state.inc_nonce(address)
+        {
+            try_or_fail!(self.exit_substate(&StackExitKind::Failed));
+            return Capture::Exit((error.into(), Vec::new()));
         }
 
         // Transfer funds if needed
@@ -1627,11 +1695,6 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> Handler
         self.state.storage(address, index)
     }
 
-    /// Check is account storage empty
-    fn is_empty_storage(&self, address: H160) -> bool {
-        self.state.is_empty(address)
-    }
-
     fn original_storage(&self, address: H160, index: H256) -> H256 {
         self.state.original_storage(address, index)
     }
@@ -1645,9 +1708,14 @@ impl<'config, S: StackState<'config>, P: PrecompileSet> Handler
         }
     }
 
+    /// Ordinary transactions treat precompiles as warm without inserting them into the
+    /// access set. System calls consult the journal for them just like any other address.
     fn is_cold(&mut self, address: H160, maybe_index: Option<H256>) -> bool {
         match maybe_index {
-            None => !self.precompile_set.is_precompile(address) && self.state.is_cold(address),
+            None => {
+                (self.system_call_active || !self.precompile_set.is_precompile(address))
+                    && self.state.is_cold(address)
+            }
             Some(index) => self.state.is_storage_cold(address, index),
         }
     }

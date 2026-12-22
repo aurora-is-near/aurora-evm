@@ -35,15 +35,15 @@ pub mod tracing;
 
 #[cfg(feature = "tracing")]
 macro_rules! event {
-    ($x:expr) => {
-        use crate::tracing::Event::*;
-        crate::tracing::with(|listener| listener.event($x));
-    };
+    ($x:expr) => {{
+        use $crate::tracing::Event::*;
+        $crate::tracing::with(|listener| listener.event($x));
+    }};
 }
 
 #[cfg(not(feature = "tracing"))]
 macro_rules! event {
-    ($x:expr) => {};
+    ($x:expr) => {{}};
 }
 
 pub mod backend;
@@ -53,3 +53,14 @@ pub mod gasometer;
 mod macros;
 pub mod maybe_borrowed;
 pub mod runtime;
+
+#[test]
+fn executor_event_skips_its_payload_without_a_listener() {
+    let gas = ::core::cell::Cell::new(7);
+    let () = event!(FrameGasSettled {
+        gas_limit: gas.take(),
+        gas_left: 0,
+    });
+
+    assert_eq!(gas.get(), 7);
+}

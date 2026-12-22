@@ -1,18 +1,18 @@
 #[cfg(feature = "force-debug")]
 macro_rules! trace_op {
-	($($arg:tt)*) => (log::trace!(target: "evm", "OpCode {}", format_args!($($arg)*)));
+	($($arg:tt)*) => (::log::trace!(target: "evm", "OpCode {}", format_args!($($arg)*)));
 }
 
 #[cfg(not(feature = "force-debug"))]
 macro_rules! trace_op {
-    ($($arg:tt)*) => {};
+    ($($arg:tt)*) => {{}};
 }
 
 macro_rules! try_or_fail {
     ( $e:expr ) => {
         match $e {
             Ok(v) => v,
-            Err(e) => return Control::Exit(e.into()),
+            Err(e) => return $crate::ExitReason::from(e).into(),
         }
     };
 }
@@ -21,8 +21,8 @@ macro_rules! pop_h256 {
 	( $machine:expr, $( $x:ident ),* ) => (
 		$(
 			let $x = match $machine.stack_mut().pop() {
-				Ok(value) => H256(value.to_big_endian()),
-				Err(e) => return Control::Exit(e.into()),
+				Ok(value) => ::primitive_types::H256(value.to_big_endian()),
+				Err(e) => return $crate::ExitReason::from(e).into(),
 			};
 		)*
 	);
@@ -33,7 +33,7 @@ macro_rules! pop_u256 {
 		$(
 			let $x = match $machine.stack_mut().pop() {
 				Ok(value) => value,
-				Err(e) => return Control::Exit(e.into()),
+				Err(e) => return $crate::ExitReason::from(e).into(),
 			};
 		)*
 	);
@@ -42,9 +42,9 @@ macro_rules! pop_u256 {
 macro_rules! push_h256 {
 	( $machine:expr, $( $x:expr ),* ) => (
 		$(
-			match $machine.stack_mut().push(U256::from_big_endian(&$x[..])) {
+			match $machine.stack_mut().push(::primitive_types::U256::from_big_endian(&$x[..])) {
 				Ok(()) => (),
-				Err(e) => return Control::Exit(e.into()),
+				Err(e) => return $crate::ExitReason::from(e).into(),
 			}
 		)*
 	)
@@ -55,7 +55,7 @@ macro_rules! push_u256 {
 		$(
 			match $machine.stack_mut().push($x) {
 				Ok(()) => (),
-				Err(e) => return Control::Exit(e.into()),
+				Err(e) => return $crate::ExitReason::from(e).into(),
 			}
 		)*
 	)
@@ -68,7 +68,7 @@ macro_rules! op1_u256_fn {
         $crate::macros::push_u256!($machine, ret);
         $crate::macros::trace_op!("{} {}: {}", stringify!($op), op1, ret);
 
-        Control::Continue(1)
+        $crate::core::eval::Control::Continue(1)
     }};
 }
 
@@ -81,7 +81,7 @@ macro_rules! op2_u256_bool_ref {
         $crate::macros::push_u256!($machine, if ret { U256_ONE } else { U256_ZERO });
         $crate::macros::trace_op!("{} {}, {}: {}", stringify!($op), op1, op2, ret);
 
-        Control::Continue(1)
+        $crate::core::eval::Control::Continue(1)
     }};
 }
 
@@ -92,7 +92,7 @@ macro_rules! op2_u256 {
         $crate::macros::push_u256!($machine, ret);
         $crate::macros::trace_op!("{} {}, {}: {}", stringify!($op), op1, op2, ret);
 
-        Control::Continue(1)
+        $crate::core::eval::Control::Continue(1)
     }};
 }
 
@@ -103,7 +103,7 @@ macro_rules! op2_u256_tuple {
         $crate::macros::push_u256!($machine, ret);
         $crate::macros::trace_op!("{} {}, {}: {}", stringify!($op), op1, op2, ret);
 
-        Control::Continue(1)
+        $crate::core::eval::Control::Continue(1)
     }};
 }
 
@@ -114,7 +114,7 @@ macro_rules! op2_u256_fn {
         $crate::macros::push_u256!($machine, ret);
         $crate::macros::trace_op!("{} {}, {}: {}", stringify!($op), op1, op2, ret);
 
-        Control::Continue(1)
+        $crate::core::eval::Control::Continue(1)
     }};
 }
 
@@ -125,25 +125,22 @@ macro_rules! op3_u256_fn {
         $crate::macros::push_u256!($machine, ret);
         $crate::macros::trace_op!("{} {}, {}, {}: {}", stringify!($op), op1, op2, op3, ret);
 
-        Control::Continue(1)
+        $crate::core::eval::Control::Continue(1)
     }};
 }
 
 macro_rules! as_usize_or_fail {
-    ( $v:expr ) => {{
-        if $v > $crate::utils::USIZE_MAX {
-            return Control::Exit(ExitError::UsizeOverflow.into());
-        }
-
-        $v.as_usize()
-    }};
+    ( $v:expr ) => {{ $crate::macros::as_usize_or_fail!($v, $crate::ExitError::UsizeOverflow) }};
 
     ( $v:expr, $reason:expr ) => {{
-        if $v > $crate::utils::USIZE_MAX {
-            return Control::Exit($reason.into());
+        // Evaluate the operand once. Borrow it: copying the 256-bit value changes the
+        // generated code of the opcode handlers.
+        let value = &$v;
+        if *value > $crate::utils::USIZE_MAX {
+            return $crate::ExitReason::from($reason).into();
         }
 
-        $v.as_usize()
+        value.as_usize()
     }};
 }
 

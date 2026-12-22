@@ -14,6 +14,7 @@ pub struct TaggedRuntime<'borrow> {
 pub enum RuntimeKind {
     Create(H160),
     Call(H160),
-    /// Special variant used only in `StackExecutor::execute`
+    /// The caller supplied the root runtime to `StackExecutor::execute`: the
+    /// executor drives its children but does not open or close a root substate.
     Execute,
 }
