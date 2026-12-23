@@ -35,8 +35,6 @@ pub trait Handler {
     fn code(&self, address: H160) -> Vec<u8>;
     /// Get storage value of address at index.
     fn storage(&self, address: H160, index: H256) -> H256;
-    /// Check if the storage of the address is empty.
-    fn is_empty_storage(&self, address: H160) -> bool;
     /// Returns the original slot value used to price net-metered SSTOREs.
     fn original_storage(&self, address: H160, index: H256) -> H256;
 
@@ -98,6 +96,9 @@ pub trait Handler {
     /// Invoke a create operation.
     /// The opcode's gas and initcode size checks must have passed before this callback.
     /// `StackExecutor` includes EIP-3860 in opcode pricing, not in this callback.
+    /// A creation that succeeds must be completed through a trap: an immediate exit carries
+    /// no address. An immediate rejection pushes zero, a revert also exposes its payload,
+    /// and a fatal exit halts the caller.
     fn create(
         &mut self,
         caller: H160,

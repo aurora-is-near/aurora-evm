@@ -13,6 +13,12 @@ pub enum Control<H: Handler> {
     Exit(ExitReason),
 }
 
+impl<H: Handler> From<ExitReason> for Control<H> {
+    fn from(reason: ExitReason) -> Self {
+        Self::Exit(reason)
+    }
+}
+
 fn handle_other<H: Handler>(state: &mut Runtime, opcode: Opcode, handler: &mut H) -> Control<H> {
     match handler.other(opcode, &mut state.machine) {
         Ok(()) => Control::Continue,
@@ -73,7 +79,12 @@ pub fn finish_create(
     address: Option<H160>,
     return_data: Vec<u8>,
 ) -> Result<(), ExitReason> {
-    runtime.return_data_buffer = return_data;
+    // EIP-211: a creation exposes only the revert payload, never installed code.
+    runtime.return_data_buffer = if reason.is_revert() {
+        return_data
+    } else {
+        Vec::new()
+    };
     let create_address = address.map_or(H256::zero(), H256::from);
 
     match reason {

@@ -5,13 +5,16 @@ use std::fs;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
+mod validation;
+
 pub fn command() -> Command {
     Command::new("block")
-        .about("Parse EEST blockchain fixtures without executing blocks")
+        .about("Run EEST blockchain fixtures using stateless validation")
         .after_help(
             "Directories are searched recursively. Hidden entries and directory symlinks found \
              inside them are skipped; file symlinks are followed. Each canonical path is parsed \
-             once. A run that matches no fixture fails.",
+             once. Only single-block Cancun, Prague and Osaka fixtures without expectException \
+             are executed. A run with no eligible fixtures fails.",
         )
         .arg(arg!(<PATH> ... "JSON file or directory").value_parser(value_parser!(PathBuf)))
         .arg(arg!(-n --"test-name" <TEST_NAME> "Match a substring of the fixture name"))
@@ -26,9 +29,11 @@ struct Summary {
     supported: usize,
     blocks: usize,
     expected_rejections: usize,
+    passed: usize,
+    failed: usize,
 }
 
-pub fn parse(matches: &ArgMatches) -> Result<(), String> {
+pub fn run(matches: &ArgMatches) -> Result<(), String> {
     let files = discover(matches)?;
     let test_name = matches.get_one::<String>("test-name");
     let network = matches.get_one::<String>("network");
@@ -66,6 +71,16 @@ pub fn parse(matches: &ArgMatches) -> Result<(), String> {
                 .iter()
                 .filter(|block| block.expect_exception.is_some())
                 .count();
+
+            if let Some(result) = validation::validate(&fixture) {
+                match result {
+                    Ok(()) => summary.passed += 1,
+                    Err(error) => {
+                        summary.failed += 1;
+                        eprintln!("{}::{name} [{}]: {error}", path.display(), actual.as_str());
+                    }
+                }
+            }
         })
         .map_err(|err| format!("{}: {err}", path.display()))?;
     }
@@ -82,10 +97,24 @@ pub fn parse(matches: &ArgMatches) -> Result<(), String> {
         "Blocks in matched fixtures: {} (expected rejections: {})",
         summary.blocks, summary.expected_rejections
     );
-    println!("No blocks were executed.");
+    println!(
+        "Stateless validation: {} passed, {} failed, {} skipped",
+        summary.passed,
+        summary.failed,
+        summary.matched - summary.passed - summary.failed
+    );
 
     if summary.matched == 0 {
         return Err(no_match_error(network, &networks));
+    }
+    if summary.failed != 0 {
+        return Err(format!(
+            "{} block fixtures failed validation",
+            summary.failed
+        ));
+    }
+    if summary.passed == 0 {
+        return Err("No matching fixtures eligible for stateless validation".into());
     }
 
     Ok(())

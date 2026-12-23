@@ -13,12 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bytes when possible and padding unwritten bytes with zeroes when needed.
 - `Backend::code_rc` defaults to wrapping the result of `code`. Backends can override it
   to share existing code without copying its bytes.
+- `executor::stack` now re-exports `PrecompileResult`, the result type returned by a
+  recognized precompile. Implementations of `PrecompileSet::execute` can use
+  `Option<PrecompileResult>` without defining their own alias.
 
 ### Changed
 
-- **Breaking:** `GasCost` is now non-exhaustive. `GasCost::Call::new_account_charged`
-  replaces `target_exists`: set it when the new-account surcharge is due, not when the
-  target exists. `CALL` pricing records `ExternalOperation::IsEmpty` and queries the
+- **Breaking:** Removed the unused `Handler::is_empty_storage` method. Remove it from
+  custom `Handler` implementations. `Backend::is_empty_storage` is unchanged and is
+  still used for contract creation collision checks.
+- **Breaking:** `GasCost::Call::new_account_charged` replaces `target_exists`: set it
+  when the new-account surcharge is due, not when the target exists.
+  `CALL` pricing records `ExternalOperation::IsEmpty` and queries the
   target only when its status can affect that surcharge. `CALLCODE`, `DELEGATECALL`,
   and `STATICCALL` no longer carry `target_exists` or record `IsEmpty` during pricing.
   Ethereum gas charges are unchanged.
@@ -46,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Config::call_stipend` from its own opcode charge, in ordinary execution and in estimate
   mode; otherwise it fails with `OutOfGas`. Presets are unaffected: their stipend of 2,300 is
   below the 9,000 charged for a value transfer.
+- **Breaking:** The fields of `I256` are now private to prevent inconsistent signs and
+  magnitudes. Replace tuple construction with `I256::from(word)` using a two's-complement
+  `U256`, and use `into_parts()` instead of field access or destructuring.
+  `value % I256::zero()` now returns zero instead of panicking. The `SMOD` opcode
+  already returned zero for a zero divisor.
 - **Breaking (estimate mode only):** Frames use ordinary SSTORE pricing and gas forwarding.
   `StackExecutor::used_gas()` now reports an optimistic candidate: take the larger of gross
   gas and the calldata floor, add the configured stipend, scale by 64/63 and cap at the root
@@ -96,6 +107,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   maps, keyed by shared code allocation rather than account address.
 - **Breaking:** `StackExecutor` holds single-threaded `Rc` handles and no longer
   implements `Send` or `Sync`, even when its state and precompiles do.
+- EIP-7702 authorization processing uses the authority's already-read code, balance and
+  nonce to decide the refund. In the in-memory state this avoids a second `Backend::basic`
+  lookup and a conditional `Backend::has_code` lookup when the authority is not yet journaled.
 
 ### Removed
 
@@ -107,10 +121,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `MemoryBackend` no longer treats explicitly stored zero values as occupied storage.
+  Zero-only storage can no longer cause a false CREATE or CREATE2 collision.
 - If resuming a parent after CALL or CREATE fails, the executor now closes that frame
   through the normal exit path instead of returning with frames still open. Fatal subcalls
   discard all affected frames; a precompile cannot turn them into success, revert, or
   a normal CALL failure.
+- `MemoryBackend::block_hash` now enforces the 256-block `BLOCKHASH` window even when
+  `MemoryVicinity::block_hashes` contains a longer history. Index 0 is the parent;
+  the 256th ancestor is available, and older queries return zero.
 - Restore `with-codec` builds: SCALE index 15 remains `InvalidCode`, 16 remains
   `CreateContractStartingWithEF`, and `UsizeOverflow` uses the distinct index 17.
 - Direct `Gasometer::record_stipend` calls cannot return more gas than was charged: the excess
@@ -121,6 +140,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of reading past the cap or reaching a fatal write error. CALL output ranges are checked
   before child entry; return-data copy failures are not ordinary call failures.
   Default presets remain uncapped.
+- `Memory::get` now reserves the output once, avoiding reallocation when a read spans
+  stored bytes and an unwritten tail. It does not add the requested offset and length;
+  the output length must still fit in a host allocation. Unwritten bytes remain zero,
+  and `RETURN` and `REVERT` produce the same data at the same gas cost.
 - Committing a child that touches an account no longer discards a parent storage reset
   or exposes pre-reset slots to later reads and SSTORE pricing.
 - Static calls with custom pre-EIP-161 account-existence rules no longer materialize
@@ -133,6 +156,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when code-deposit gas is insufficient. EIP-2 configurations still fail creation.
 - Code-deposit cost overflow now fails the gasometer with `OutOfGas` instead of
   overflowing or wrapping the charge in the public `Gasometer::record_deposit` method.
+- A creation that cannot set the nonce of the new account closes its frame as failed
+  instead of returning with the frame still open. Before, the caller went on running on the
+  child's gas meter and journal, and exporting the state at the end panicked. The gas
+  allocated to the creation is consumed; the creator's nonce increment is kept.
+- `Handler::create` may finish a creation immediately with a revert or a fatal exit: debug
+  builds no longer panic on them. An immediate success is still rejected in debug builds,
+  because only a trap can deliver the created address.
+- `Runtime::finish_create` keeps return data only for a revert (EIP-211). Data passed with
+  an error or a success no longer reaches `RETURNDATASIZE` and `RETURNDATACOPY`.
+  `StackExecutor` never passed such data, so its results are unchanged.
 - **Breaking:** `Log` RLP encodes `data` as a byte string, not a list of bytes. The decoder
   requires exactly one complete log and rejects previously emitted list-form data and trailing bytes.
 - A final CREATE or CREATE2 exceeding the EIP-3860 initcode limit or unable to pay its
@@ -140,18 +173,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of allowing the frame to succeed at end of code with a failed gasometer.
   As an additional safeguard, bytecode and precompile exits reject success or revert
   with a failed gasometer; a successful frame with exactly zero gas remaining is still valid.
+- With `tracing`, `transact_call` now emits `Exit` after `TransactCall` if the sender nonce
+  is exhausted, incrementing it fails, or EIP-7702 authorization processing returns an error.
+  `transact_create2` no longer emits a stray `Exit` for oversized initcode rejected before
+  `TransactCreate2`. Execution results, gas charges and state changes are unchanged.
 - Precompile subcalls with no explicit gas limit now forward the available gas on Frontier
   and other pre-EIP-150 configurations instead of failing as if `u64::MAX` were requested.
   Explicit limits still undergo the fork's existing affordability check.
 - `Gasometer::record_cost` compares the charge with the remaining gas rather than adding it
   to gas already used. Excessive charges return `OutOfGas` and fail the gasometer instead of
   overflowing in debug builds or wrapping in release builds, including after a prior failure.
+- `Gasometer::record_dynamic_cost` debits the memory and opcode cost from the gas still
+  available instead of adding them to the gas already used. A charge whose total does not fit
+  in `u64` returns `OutOfGas` and fails the gasometer. Before, with a gas limit of `u64::MAX`
+  such a charge could be accepted and overflow the gas used, panicking in debug builds and
+  wrapping in release builds; once the frame had paid for memory, the error was returned but
+  the gasometer kept reporting gas and accepting later charges.
 - With the `tracing` feature, a `CREATE` or `CREATE2` whose creator nonce is `2^64 - 1` emits
   its `Create` event before the `Exit` event of the `MaxNonce` failure, as creations failing the
   depth or balance check do. Before, that `Exit` had no matching `Create`, so a tracer pairing
   the events closed the calling frame instead. A `CREATE2` or fixed-address creation
   transaction from such a sender now also emits `Create` before its `Exit`. Execution outcomes
   and gas are unchanged.
+- `StackExecutor::system_call` no longer prewarms precompiles. `CREATE` and `CREATE2`
+  warm the destination without warming the creator. In a system call, `BALANCE`
+  now costs 2,600 gas instead of 100 when it first touches a cold precompile or creator.
+  Gas of ordinary transactions does not change: they still start with warm precompiles,
+  and the creator is already warm there.
 - A precompile's subcall (`PrecompileHandle::call`) is priced as the `CALL` opcode it stands
   in for, input-memory expansion included: the gas known before the state access is checked
   before the target is read, and the target and its EIP-7702 delegate become warm in the

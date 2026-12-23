@@ -27,8 +27,8 @@ mod rlp_strict;
 pub mod spec;
 mod stateless;
 pub mod system_calls;
-#[cfg(test)]
-mod test_utils;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
 pub mod transaction;
 pub mod trie;
 pub mod withdrawal;

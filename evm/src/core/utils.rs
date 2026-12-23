@@ -30,19 +30,55 @@ const SIGN_BIT_MASK: U256 = U256([
     0x7fff_ffff_ffff_ffff,
 ]);
 
+/// A signed EVM word in the range `-2^255..=2^255 - 1`.
+///
+/// Convert to and from a two's-complement [`U256`] with [`From`]. Only zero
+/// has [`Sign::Zero`], and only the minimum value has magnitude `2^255`.
+/// Division truncates toward zero; the minimum divided by -1 wraps to itself.
+/// A nonzero remainder has the dividend's sign. Both operations return zero
+/// for a zero divisor, as specified for `SDIV` and `SMOD`.
+///
+/// The fields are private so the sign cannot disagree with the magnitude:
+/// ```compile_fail
+/// use aurora_evm::utils::{I256, Sign};
+/// use primitive_types::U256;
+///
+/// let invalid = I256(Sign::Zero, U256::one());
+/// ```
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct I256(pub Sign, pub U256);
+pub struct I256(Sign, U256);
 
 impl I256 {
+    /// Returns the canonical sign and unsigned magnitude, not the two's-complement bits.
+    #[must_use]
+    pub const fn into_parts(self) -> (Sign, U256) {
+        (self.0, self.1)
+    }
+
     /// Zero value of I256.
     #[must_use]
     pub const fn zero() -> Self {
         Self(Sign::Zero, U256_ZERO)
     }
+
     /// Minimum value of I256.
     #[must_use]
     pub fn min_value() -> Self {
         Self(Sign::Minus, (U256::MAX & SIGN_BIT_MASK) + U256_ONE)
+    }
+
+    /// The caller has ruled out zero. `SMOD` checks the raw divisor first so it can
+    /// return zero without converting either operand to `I256`.
+    #[inline]
+    pub(super) fn rem_nonzero(self, divisor: Self) -> Self {
+        debug_assert_ne!(divisor.0, Sign::Zero);
+        // The remainder is smaller than |divisor| <= 2^255, so it needs no sign mask.
+        let r = self.1 % divisor.1;
+        if r == U256_ZERO {
+            Self::zero()
+        } else {
+            Self(self.0, r)
+        }
     }
 }
 
@@ -99,7 +135,8 @@ impl Div for I256 {
     type Output = Self;
 
     fn div(self, other: Self) -> Self {
-        if other == Self::zero() {
+        // Only zero has `Sign::Zero`, so the sign alone identifies a zero divisor.
+        if other.0 == Sign::Zero {
             return Self::zero();
         }
 
@@ -107,7 +144,9 @@ impl Div for I256 {
             return Self::min_value();
         }
 
-        let d = (self.1 / other.1) & SIGN_BIT_MASK;
+        // The quotient reaches 2^255 only for the minimum divided by 1 or -1, handled
+        // above, so it needs no sign mask.
+        let d = self.1 / other.1;
 
         if d == U256_ZERO {
             return Self::zero();
@@ -129,47 +168,96 @@ impl Rem for I256 {
     type Output = Self;
 
     fn rem(self, other: Self) -> Self {
-        let r = (self.1 % other.1) & SIGN_BIT_MASK;
-
-        if r == U256_ZERO {
-            return Self::zero();
+        if other.0 == Sign::Zero {
+            Self::zero()
+        } else {
+            self.rem_nonzero(other)
         }
-
-        Self(self.0, r)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::{I256, Sign, U256_ONE};
+    use crate::utils::{I256, Sign, U256_ONE, U256_ZERO};
     use primitive_types::U256;
-    use std::num::Wrapping;
 
     #[test]
-    fn div_i256() {
-        // Sanity checks based on i8. Notice that we need to use `Wrapping` here because
-        // Rust will prevent the overflow by default whereas the EVM does not.
-        assert_eq!(Wrapping(i8::MIN) / Wrapping(-1), Wrapping(i8::MIN));
+    fn signed_words_round_trip_and_compare_consistently() {
+        let minimum = U256_ONE << 255;
+        let cases = [
+            (minimum, Sign::Minus, minimum),
+            (U256::MAX, Sign::Minus, U256_ONE),
+            (U256_ZERO, Sign::Zero, U256_ZERO),
+            (U256_ONE, Sign::Plus, U256_ONE),
+            (minimum - 1, Sign::Plus, minimum - 1),
+        ];
 
-        assert_eq!(100i8 / -1, -100i8);
-        assert_eq!(100i8 / 2, 50i8);
+        for (i, &(word, sign, magnitude)) in cases.iter().enumerate() {
+            let value = I256::from(word);
 
-        // Now the same calculations based on i256
-        let one = I256(Sign::Zero, U256_ONE);
-        let one_hundred = I256(Sign::Zero, U256::from(100));
-        let fifty = I256(Sign::Plus, U256::from(50));
-        let two = I256(Sign::Zero, U256::from(2));
-        let neg_one_hundred = I256(Sign::Minus, U256::from(100));
-        let minus_one = I256(Sign::Minus, U256::from(1));
-        let max_value = I256(Sign::Plus, U256::from(2).pow(U256::from(255)) - 1);
-        let neg_max_value = I256(Sign::Minus, U256::from(2).pow(U256::from(255)) - 1);
+            assert_eq!(value.into_parts(), (sign, magnitude));
+            assert_eq!(U256::from(value), word);
 
-        assert_eq!(I256::min_value() / minus_one, I256::min_value());
-        assert_eq!(I256::min_value() / one, I256::min_value());
-        assert_eq!(max_value / one, max_value);
-        assert_eq!(max_value / minus_one, neg_max_value);
+            for (j, &(other, _, _)) in cases.iter().enumerate() {
+                let other = I256::from(other);
 
-        assert_eq!(one_hundred / minus_one, neg_one_hundred);
-        assert_eq!(one_hundred / two, fifty);
+                assert_eq!(value.cmp(&other), i.cmp(&j));
+                assert_eq!(value.partial_cmp(&other), Some(i.cmp(&j)));
+                assert_eq!(value == other, i == j);
+            }
+        }
+    }
+
+    #[test]
+    fn division_and_remainder_preserve_canonical_zero_and_signed_limits() {
+        let zero = I256::zero();
+        let one = I256::from(U256_ONE);
+        let minus_one = I256::from(U256::MAX);
+        let min = I256::from(U256_ONE << 255);
+        let max = I256::from((U256_ONE << 255) - 1);
+
+        assert_eq!(I256::default(), zero);
+        assert_eq!(I256::min_value(), min);
+        assert_eq!(min / minus_one, min);
+        assert_eq!(min / one, min);
+        assert_eq!(min / min, one);
+        assert_eq!(max / one, max);
+        assert_eq!(max / minus_one, I256::from((U256_ONE << 255) + 1));
+        assert_eq!(minus_one / max, zero);
+        assert_eq!(min % max, minus_one);
+        assert_eq!(max % min, max);
+        assert_eq!(min % minus_one, zero);
+        assert_eq!(min % min, zero);
+
+        for value in [min, minus_one, zero, one, max] {
+            assert_eq!(value / zero, zero);
+            assert_eq!(value % zero, zero);
+            assert_eq!(zero / value, zero);
+            assert_eq!(zero % value, zero);
+        }
+    }
+
+    #[test]
+    fn quotients_and_remainders_of_signed_limits_stay_canonical() {
+        let minimum = U256_ONE << 255;
+        let words = [
+            minimum,
+            minimum + 1,
+            U256::MAX - 1,
+            U256::MAX,
+            U256_ZERO,
+            U256_ONE,
+            U256::from(2),
+            minimum - 1,
+        ];
+
+        for dividend in words.map(I256::from) {
+            for divisor in words.map(I256::from) {
+                // Only a canonical value survives the trip through its two's-complement word.
+                for result in [dividend / divisor, dividend % divisor] {
+                    assert_eq!(I256::from(U256::from(result)), result);
+                }
+            }
+        }
     }
 }

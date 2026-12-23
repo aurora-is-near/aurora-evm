@@ -192,7 +192,16 @@ pub trait Backend {
     fn gas_price(&self) -> U256;
     /// Origin.
     fn origin(&self) -> H160;
-    /// Environmental block hash.
+    /// Returns the hash at the absolute block height `number` for `BLOCKHASH`.
+    /// Implementations must return zero unless `number` is one of the 256 blocks preceding
+    /// the current block. The interpreter does not enforce this window.
+    ///
+    /// See the [Yellow Paper, Appendix H, opcode 0x40][blockhash].
+    ///
+    /// [EIP-2935: Serve historical block hashes from state][eip-2935] does not extend this window.
+    ///
+    /// [blockhash]: https://ethereum.github.io/yellowpaper/paper.pdf
+    /// [eip-2935]: https://eips.ethereum.org/EIPS/eip-2935
     fn block_hash(&self, number: U256) -> H256;
     /// Environmental block number.
     fn block_number(&self) -> U256;
@@ -202,11 +211,19 @@ pub trait Backend {
     fn block_timestamp(&self) -> U256;
     /// Environmental block difficulty.
     fn block_difficulty(&self) -> U256;
-    /// Get environmental block randomness.
+    /// Supply `prev_randao` from the Merge onward. For proof-of-work blocks, return
+    /// `None` so opcode `0x44` reads [`Self::block_difficulty`] instead.
+    ///
+    /// [EIP-4399: Supplant DIFFICULTY opcode with PREVRANDAO][eip-4399]
+    ///
+    /// [eip-4399]: https://eips.ethereum.org/EIPS/eip-4399
     fn block_randomness(&self) -> Option<H256>;
     /// Environmental block gas limit.
     fn block_gas_limit(&self) -> U256;
-    /// Environmental block base fee.
+    /// Returns the block's base fee per gas from London onward.
+    ///
+    /// - [EIP-1559: Fee market change for ETH 1.0 chain](https://eips.ethereum.org/EIPS/eip-1559)
+    /// - [EIP-3198: BASEFEE opcode](https://eips.ethereum.org/EIPS/eip-3198)
     fn block_base_fee_per_gas(&self) -> U256;
     /// Environmental chain ID.
     fn chain_id(&self) -> U256;
@@ -238,19 +255,26 @@ pub trait Backend {
     }
     /// Get storage value of address at index.
     fn storage(&self, address: H160, index: H256) -> H256;
-    /// Check if the storage of the address is empty.
+    /// Returns true if the account has no nonzero storage values.
     fn is_empty_storage(&self, address: H160) -> bool;
     /// Returns the slot's original value for SSTORE net metering (EIP-2200).
     ///
     /// A transaction-entry snapshot can delegate to [`Self::storage`]. An overlay must
     /// preserve the original across writes; zero denotes an empty slot, not missing data.
     fn original_storage(&self, address: H160, index: H256) -> H256;
-    /// CANCUN hard fork
-    /// [EIP-4844]: Shard Blob Transactions
-    /// [EIP-7516]: BLOBBASEFEE instruction
+    /// Returns the block's blob base fee for `BLOBBASEFEE`.
+    /// Supply `Some(fee)` from Cancun onward, even for transactions without blobs.
+    /// The opcode treats `None` as zero; it does not calculate the fee.
+    ///
+    /// - [EIP-4844: Shard Blob Transactions](https://eips.ethereum.org/EIPS/eip-4844)
+    /// - [EIP-7516: BLOBBASEFEE instruction](https://eips.ethereum.org/EIPS/eip-7516)
     fn blob_gas_price(&self) -> Option<u128>;
-    /// Get `blob_hash` from `blob_versioned_hashes` by index
-    /// [EIP-4844]: BLOBHASH - <https://eips.ethereum.org/EIPS/eip-4844#opcode-to-get-versioned-hashes>
+    /// Returns the transaction's versioned blob hash at `index` for `BLOBHASH`,
+    /// or `None` if the index is out of range.
+    ///
+    /// [EIP-4844: Shard Blob Transactions][blobhash]
+    ///
+    /// [blobhash]: https://eips.ethereum.org/EIPS/eip-4844#opcode-to-get-versioned-hashes
     fn get_blob_hash(&self, index: usize) -> Option<U256>;
 }
 

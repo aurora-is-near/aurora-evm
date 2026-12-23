@@ -109,26 +109,23 @@ impl Memory {
         Ok(())
     }
 
-    /// Get memory region at given offset.
+    /// Copies `size` bytes starting at `offset`, padding unwritten bytes with zeros.
+    /// Reading does not expand EVM memory; the caller must bound the output size.
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// Value of `size` is considered trusted. If they're too large,
-    /// the program can run out of memory, or it can overflow.
+    /// Panics if `size` exceeds `isize::MAX`. Even a representable allocation can fail
+    /// if the host runs out of memory.
     #[must_use]
-    pub fn get(&self, mut offset: usize, size: usize) -> Vec<u8> {
-        if offset > self.data.len() {
-            offset = self.data.len();
-        }
+    pub fn get(&self, offset: usize, size: usize) -> Vec<u8> {
+        let available = self.data.get(offset..).unwrap_or_default();
+        let copy_len = size.min(available.len());
 
-        let mut end = offset + size;
-        if end > self.data.len() {
-            end = self.data.len();
-        }
+        let mut result = Vec::with_capacity(size);
+        result.extend_from_slice(&available[..copy_len]);
+        result.resize(size, 0);
 
-        let mut ret = self.data[offset..end].to_vec();
-        ret.resize(size, 0);
-        ret
+        result
     }
 
     /// Get `H256` value from a specific offset in memory.
@@ -295,6 +292,65 @@ fn next_multiple_of_32(x: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::next_multiple_of_32;
+
+    #[test]
+    fn reads_copy_only_available_bytes_and_pad_the_tail() {
+        let mut memory = super::Memory::new(32);
+        memory.set(0, &[1, 2, 3], 3).unwrap();
+        let cases: &[(usize, usize, &[u8])] = &[
+            (0, 3, &[1, 2, 3]),
+            (1, 0, &[]),
+            (1, 1, &[2]),
+            (2, 1, &[3]),
+            (1, 4, &[2, 3, 0, 0]),
+            (3, 2, &[0, 0]),
+            (usize::MAX - 1, 3, &[0, 0, 0]),
+            (usize::MAX, 2, &[0, 0]),
+            (usize::MAX, 0, &[]),
+        ];
+
+        for &(offset, size, expected) in cases {
+            assert_eq!(
+                memory.get(offset, size),
+                expected,
+                "offset={offset}, size={size}"
+            );
+        }
+
+        assert_eq!(memory.data(), &[1, 2, 3]);
+        assert_eq!(memory.effective_len(), 0);
+    }
+
+    /// A read reserves its result once. Copying the stored bytes first and then growing that
+    /// copy for the unwritten tail would reallocate and leave spare capacity behind.
+    #[test]
+    fn a_read_reserves_exactly_the_requested_size() {
+        let mut memory = super::Memory::new(64);
+        memory.set(0, &[7; 32], 32).unwrap();
+
+        for (offset, size) in [
+            // Stored bytes only.
+            (0, 32),
+            // Stored bytes with a short unwritten tail.
+            (0, 33),
+            (8, 32),
+            // Stored bytes with a long unwritten tail.
+            (31, 33),
+            // Unwritten bytes only.
+            (32, 8),
+            // Nothing to read.
+            (usize::MAX, 0),
+        ] {
+            let read = memory.get(offset, size);
+
+            assert_eq!(read.len(), size, "offset={offset}, size={size}");
+            assert_eq!(
+                read.capacity(),
+                Vec::<u8>::with_capacity(size).capacity(),
+                "offset={offset}, size={size}"
+            );
+        }
+    }
 
     #[test]
     fn test_next_multiple_of_32() {
