@@ -18,6 +18,7 @@ pub mod types;
 pub mod vm;
 
 mod assertions;
+mod block;
 mod config;
 mod execution_results;
 mod precompiles;
@@ -94,7 +95,12 @@ fn main() -> Result<(), String> {
                         .action(ArgAction::SetTrue),
                 ),
         )
+        .subcommand(block::command())
         .get_matches();
+
+    if let Some(matches) = matches.subcommand_matches("block") {
+        return block::parse(matches);
+    }
 
     if let Some(matches) = matches.subcommand_matches("vm") {
         let verbose_output = VerboseOutput {

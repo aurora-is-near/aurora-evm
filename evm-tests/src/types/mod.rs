@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 
 pub mod account_state;
 pub mod blob;
+pub mod blockchain;
 pub mod eip_4844;
 pub mod eip_7702;
 mod info;
